@@ -23,7 +23,7 @@ jobs:
             const eventAction = context.payload.action;
 
             // Dynamically load owners from .github/CODEOWNERS
-            let ownersDisplayList = ['@Anurag-Chourasia', '@Anurag-Chourasia-iOS'];
+            let ownersDisplayList = ['@Anurag-Chourasia', '@Anurag-Chourasia-iOS', '@nikiofficial21-iOS'];
             let owners = ownersDisplayList.map(h => h.replace('@', '').toLowerCase());
 
             try {
