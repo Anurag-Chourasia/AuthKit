@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Anurag-Chourasia/LocalizationKit.git",
       "state" : {
-        "revision" : "2855345bdad6fdd9bbedc9185fd0053f8ae0f435",
-        "version" : "0.11.0"
+        "revision" : "c8f12d4e2c81f98e9d2749d9fbacec0b767e2459",
+        "version" : "0.12.0"
       }
     },
     {
