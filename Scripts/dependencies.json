@@ -1,15 +1,19 @@
 {
   "designtokenskit": {
-    "revision": "d5fc44008aeaebab3ea1d35177422b984b40d8b3",
-    "version": "1.3.0"
+    "revision": "68ec1a92e02a2ea374d544a53ce90656a737c756",
+    "version": "1.27.0"
+  },
+  "localizationkit": {
+    "revision": "c8f12d4e2c81f98e9d2749d9fbacec0b767e2459",
+    "version": "0.12.0"
   },
   "supabase-swift": {
     "revision": "63fa5a8c650fad12a14543186024bd3214a65d9c",
     "version": "2.55.6"
   },
   "swift-asn1": {
-    "revision": "3b6410f7dee09eb33cdd26260c5fd47fda19b0e2",
-    "version": "1.7.3"
+    "revision": "97fd57437fc94cfa6b62f2b8f84c50f433534e17",
+    "version": "1.7.5"
   },
   "swift-clocks": {
     "revision": "82440fa0a8b1c381a6d1e8e0fc7bbba53ec63204",
@@ -32,8 +36,8 @@
     "version": "2.1.2"
   },
   "uicomponentskit": {
-    "revision": "730ee9425ab5496ff2548c76ca23767ac58357b5",
-    "version": "1.3.0"
+    "revision": "e3e3f262aaef25c2dcc2b525be9a833cc6c1aa5c",
+    "version": "1.13.0"
   },
   "xctest-dynamic-overlay": {
     "revision": "d9308ad679143c26a30dec52daefe82f54af2b82",
