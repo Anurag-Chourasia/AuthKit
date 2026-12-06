@@ -79,4 +79,18 @@ final class AuthUserTests: XCTestCase {
         let emptyNames = AuthUser(id: UUID(), email: nil, firstName: "", lastName: "")
         XCTAssertNil(emptyNames.fullName)
     }
+
+    func testIsPasswordUserReflectsProvider() {
+        let nilProvider = AuthUser(id: UUID(), email: "a@example.com", provider: nil)
+        XCTAssertTrue(nilProvider.isPasswordUser)
+
+        let emailProvider = AuthUser(id: UUID(), email: "a@example.com", provider: "email")
+        XCTAssertTrue(emailProvider.isPasswordUser)
+
+        let googleProvider = AuthUser(id: UUID(), email: "a@example.com", provider: "google")
+        XCTAssertFalse(googleProvider.isPasswordUser)
+
+        let appleProvider = AuthUser(id: UUID(), email: "a@example.com", provider: "apple")
+        XCTAssertFalse(appleProvider.isPasswordUser)
+    }
 }
