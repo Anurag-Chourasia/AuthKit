@@ -128,6 +128,18 @@ private actor SpyAuthBackend: AuthBackend {
     func changePassword(currentPassword: String, newPassword: String) async throws {
         recordedCalls.append("changePassword")
     }
+    func verifyCurrentPassword(_ password: String) async throws {
+        recordedCalls.append("verifyCurrentPassword:\(password)")
+    }
+
+    func signOutGlobal() async throws {
+        recordedCalls.append("signOutGlobal")
+    }
+
+    func validateSession() async throws -> AuthUser? {
+        recordedCalls.append("validateSession")
+        return defaultUser
+    }
 }
 
 final class AuthBackendDefaultsAndServiceTests: XCTestCase {
@@ -182,6 +194,21 @@ final class AuthBackendDefaultsAndServiceTests: XCTestCase {
         )
         let pwd2 = await activeBackend.updatedPassword
         XCTAssertEqual(pwd2, "otp-password")
+
+        try await activeBackend.verifyCurrentPassword("old")
+        let validated = try await activeBackend.validateSession()
+        XCTAssertEqual(validated?.email, "old@example.com")
+        try await activeBackend.signOutGlobal()
+        let afterGlobalSignOut = try await activeBackend.currentUser()
+        XCTAssertNil(afterGlobalSignOut)
+
+        XCTAssertEqual(AuthBackendError.invalidCurrentPassword.localizedDescription, "errors.invalid_current_password")
+        XCTAssertEqual(
+            AuthBackendError.resetLinkInvalidOrExpired(message: "expired").localizedDescription,
+            "errors.reset_link_expired"
+        )
+        XCTAssertEqual(AuthBackendError.sessionRevoked.localizedDescription, "errors.session_expired")
+        XCTAssertEqual(AuthBackendError.missingEmail.localizedDescription, "errors.generic")
     }
 
     func testAuthServiceForwardsAllMethodsToBackend() async throws {
@@ -213,9 +240,13 @@ final class AuthBackendDefaultsAndServiceTests: XCTestCase {
             phone: "+1555"
         )
         let p2 = try await service.updateProfile(firstName: "Only", lastName: nil, phone: nil)
+        try await service.verifyCurrentPassword("pwd")
+        let validated = try await service.validateSession()
+        try await service.signOutGlobal()
 
         XCTAssertEqual(p1.email, "u@example.com")
         XCTAssertEqual(p2.firstName, "Only")
+        XCTAssertEqual(validated?.email, "spy@example.com")
 
         let calls = await spy.recordedCalls
         XCTAssertTrue(calls.contains("events"))
@@ -231,5 +262,8 @@ final class AuthBackendDefaultsAndServiceTests: XCTestCase {
         XCTAssertTrue(calls.contains("deleteAccount"))
         XCTAssertTrue(calls.contains("updateProfile:u@example.com:First:Last"))
         XCTAssertTrue(calls.contains("updateProfile:nil:Only:nil"))
+        XCTAssertTrue(calls.contains("verifyCurrentPassword:pwd"))
+        XCTAssertTrue(calls.contains("validateSession"))
+        XCTAssertTrue(calls.contains("signOutGlobal"))
     }
 }

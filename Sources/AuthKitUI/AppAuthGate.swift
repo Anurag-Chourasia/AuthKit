@@ -16,18 +16,21 @@ public struct AppAuthGate<Content: View>: View {
     private let brand: AuthBrand
     private let localizer: any AuthLocalizing
     private let onSignedOut: () -> Void
+    private let pendingCallbackURL: Binding<URL?>
     private let content: (AuthUser, SessionManager) -> Content
 
     public init(brand: AuthBrand,
                 configuration: AppAuthConfiguration? = .fromBundle(),
                 backendFactory: AuthBackendFactory? = nil,
                 localizer: (any AuthLocalizing)? = nil,
+                pendingCallbackURL: Binding<URL?> = .constant(nil),
                 onSignedOut: @escaping () -> Void = {},
                 @ViewBuilder content: @escaping (AuthUser, SessionManager) -> Content) {
         self.configuration = configuration
         self.backendFactory = backendFactory
         self.brand = brand
         self.localizer = localizer ?? DefaultAuthLocalizer()
+        self.pendingCallbackURL = pendingCallbackURL
         self.onSignedOut = onSignedOut
         self.content = content
     }
@@ -36,10 +39,11 @@ public struct AppAuthGate<Content: View>: View {
                 configurationProvider: any AuthConfigurationProviding,
                 backendFactory: AuthBackendFactory? = nil,
                 localizer: (any AuthLocalizing)? = nil,
+                pendingCallbackURL: Binding<URL?> = .constant(nil),
                 onSignedOut: @escaping () -> Void = {},
                 @ViewBuilder content: @escaping (AuthUser, SessionManager) -> Content) {
         self.init(brand: brand, configuration: nil, backendFactory: backendFactory, localizer: localizer,
-                  onSignedOut: onSignedOut, content: content)
+                  pendingCallbackURL: pendingCallbackURL, onSignedOut: onSignedOut, content: content)
         self.configurationProvider = configurationProvider
     }
 
@@ -64,6 +68,7 @@ public struct AppAuthGate<Content: View>: View {
             ConfiguredAuthGate(brand: brand, configuration: configuration,
                                backendFactory: backendFactory,
                                localizer: localizer,
+                               pendingCallbackURL: pendingCallbackURL,
                                onSignedOut: onSignedOut, content: content)
         } else {
             VStack(spacing: \.sixteen) {
@@ -87,17 +92,25 @@ private struct ConfiguredAuthGate<Content: View>: View {
     let localizer: any AuthLocalizing
     let onSignedOut: () -> Void
     let content: (AuthUser, SessionManager) -> Content
+    @Binding var pendingCallbackURL: URL?
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session: SessionManager
 
     init(brand: AuthBrand, configuration: AppAuthConfiguration,
          backendFactory: AuthBackendFactory,
          localizer: any AuthLocalizing,
+         pendingCallbackURL: Binding<URL?>,
          onSignedOut: @escaping () -> Void, content: @escaping (AuthUser, SessionManager) -> Content) {
         self.brand = brand; self.configuration = configuration
         self.localizer = localizer
+        self._pendingCallbackURL = pendingCallbackURL
         self.onSignedOut = onSignedOut; self.content = content
         let backend = backendFactory(configuration)
-        _session = StateObject(wrappedValue: SessionManager(authService: AuthService(backend: backend)))
+        let manager = SessionManager(
+            authService: AuthService(backend: backend),
+            storageKey: configuration.storageKey
+        )
+        _session = StateObject(wrappedValue: manager)
     }
     var body: some View {
         Group {
@@ -131,7 +144,22 @@ private struct ConfiguredAuthGate<Content: View>: View {
             }
         }
         .environment(\.layoutDirection, localizer.isRightToLeft ? .rightToLeft : .leftToRight)
-        .task { await session.observeAuthChanges() }
+        .task {
+            async let observe: Void = session.observeAuthChanges()
+            async let validate: Void = session.refreshAndValidateSession()
+            _ = await (observe, validate)
+        }
+        .task(id: pendingCallbackURL) {
+            guard let url = pendingCallbackURL else { return }
+            pendingCallbackURL = nil
+            guard configuration.accepts(url) else { return }
+            await session.handleCallback(url)
+        }
+        .onAuthValueChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                Task { await session.refreshAndValidateSession() }
+            }
+        }
         .onAuthValueChange(of: session.state) { state in
             if state == .unauthenticated { session.isAccountPresented = false; onSignedOut() }
         }
@@ -140,8 +168,6 @@ private struct ConfiguredAuthGate<Content: View>: View {
         }
         .onOpenURL { url in
             guard configuration.accepts(url) else { return }
-            // The SDK owns an in-flight browser OAuth callback exchange.
-            guard !session.isLoading else { return }
             Task { await session.handleCallback(url) }
         }
         .overlay(alignment: .top) {

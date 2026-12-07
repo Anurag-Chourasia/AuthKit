@@ -5,23 +5,21 @@ import LocalizationKit
 
 /// Profile information section for UserSettingsView displaying name, email, and phone.
 public struct UserSettingsProfileSection: View {
-    public let user: AuthUser?
-    public let localizer: any AuthLocalizing
+    public let user: AuthUser?; public let localizer: any AuthLocalizing
     public let onSaveProfile: ((_ email: String?, _ firstName: String?, _ lastName: String?, _ phone: String?) -> Void)?
-
-    @State private var email: String = ""
-    @State private var firstName: String = ""
-    @State private var lastName: String = ""
-    @State private var phone: String = ""
-    @State private var hasEdits: Bool = false
-    @State private var isSaving: Bool = false
-    @State private var saveSuccess: Bool = false
+    public let onSaveProfileAsync: (
+        (_ email: String?, _ firstName: String?, _ lastName: String?, _ phone: String?) async throws -> Void
+    )?
+    @State var email = ""; @State var firstName = ""; @State var lastName = ""; @State var phone = ""
+    @State var hasEdits = false; @State var isSyncingFromUser = false; @State var isSaving = false
+    @State var saveSuccess = false; @State var saveErrorMessage: String?
 
     public init(
         user: AuthUser?, localizer: (any AuthLocalizing)? = nil,
         onSaveProfile: ((_ email: String?, _ firstName: String?, _ lastName: String?, _ phone: String?) -> Void)? = nil
     ) {
-        self.user = user; self.localizer = localizer ?? DefaultAuthLocalizer(); self.onSaveProfile = onSaveProfile
+        self.user = user; self.localizer = localizer ?? DefaultAuthLocalizer()
+        self.onSaveProfile = onSaveProfile; self.onSaveProfileAsync = nil
         _email = State(initialValue: user?.email ?? ""); _firstName = State(initialValue: user?.firstName ?? "")
         _lastName = State(initialValue: user?.lastName ?? ""); _phone = State(initialValue: user?.phone ?? "")
     }
@@ -31,106 +29,65 @@ public struct UserSettingsProfileSection: View {
         self.init(user: user, localizer: localizer, onSaveProfile: onSaveProfile.map { cb in { cb($1, $2, $3) } })
     }
 
+    public init(
+        user: AuthUser?, localizer: (any AuthLocalizing)? = nil,
+        onSaveProfileAsync: (
+            (_ email: String?, _ firstName: String?, _ lastName: String?, _ phone: String?) async throws -> Void
+        )?
+    ) {
+        self.user = user; self.localizer = localizer ?? DefaultAuthLocalizer()
+        self.onSaveProfile = nil; self.onSaveProfileAsync = onSaveProfileAsync
+        _email = State(initialValue: user?.email ?? ""); _firstName = State(initialValue: user?.firstName ?? "")
+        _lastName = State(initialValue: user?.lastName ?? ""); _phone = State(initialValue: user?.phone ?? "")
+    }
+
     private var isModified: Bool {
-        let curEmail = email.trimmingCharacters(in: .whitespaces)
-        let curFirst = firstName.trimmingCharacters(in: .whitespaces)
-        let curLast = lastName.trimmingCharacters(in: .whitespaces)
-        let curPhone = phone.trimmingCharacters(in: .whitespaces)
-        return curEmail != (user?.email ?? "").trimmingCharacters(in: .whitespaces) ||
-               curFirst != (user?.firstName ?? "").trimmingCharacters(in: .whitespaces) ||
-               curLast != (user?.lastName ?? "").trimmingCharacters(in: .whitespaces) ||
-               curPhone != (user?.phone ?? "").trimmingCharacters(in: .whitespaces)
-    }
-
-    private var canSave: Bool {
-        (hasEdits || isModified) && onSaveProfile != nil
-    }
-
-    public var body: some View {
-        Section(localizer.string(\CommonStrings.authSectionProfile)) {
-            HStack(spacing: \.twelve) {
-                Image(\.personCropCircle).foregroundStyle(\.secondary)
-                VStack(alignment: .leading, spacing: \.two) {
-                    Text(displayName).font(\.headline).foregroundStyle(user != nil ? \.primary : \.secondary)
-                    Text(email.isEmpty ? (user?.email ?? localizer.string(\CommonStrings.accountTitle)) : email)
-                        .font(\.subheadline).foregroundStyle(\.secondary)
-                }
-            }
-            .padding(.vertical, \.two)
-
-            textRow(\CommonStrings.authFieldEmail, \.envelope, $email, isEmail: true)
-            textRow(\CommonStrings.authFieldFirstName, \.person, $firstName)
-            textRow(\CommonStrings.authFieldLastName, \.person, $lastName)
-            textRow(\CommonStrings.authFieldPhoneOptional, \.phone, $phone, isPhone: true)
-
-            if canSave {
-                Button(action: saveChanges) {
-                    HStack {
-                        if isSaving {
-                            ProgressView().controlSize(.small)
-                        } else if saveSuccess {
-                            Image(\.checkmark).foregroundStyle(\.brandPrimary)
-                        }
-                        Label(localizer.string(\CommonStrings.authButtonSaveProfile), \.checkmark)
-                    }
-                }
-                .disabled(isSaving)
-            }
-        }
-        .onDisappear { if hasEdits || isModified { saveChanges() } }
-        .onChange(of: user) { u in
-            guard let u else { return }
-            email = u.email ?? ""; firstName = u.firstName ?? ""; lastName = u.lastName ?? ""; phone = u.phone ?? ""
-            hasEdits = false
-        }
-        .onChange(of: email) { _ in hasEdits = true }
-        .onChange(of: firstName) { _ in hasEdits = true }
-        .onChange(of: lastName) { _ in hasEdits = true }
-        .onChange(of: phone) { _ in hasEdits = true }
-    }
-
-    @ViewBuilder
-    private func textRow(
-        _ title: KeyPath<CommonStrings, String>, _ sym: KeyPath<SymbolTheme, AppSymbol>,
-        _ text: Binding<String>, isEmail: Bool = false, isPhone: Bool = false
-    ) -> some View {
-        HStack {
-            Label(localizer.string(title), sym).foregroundStyle(\.secondary)
-            Spacer()
-            TextField(localizer.string(title), text: text).multilineTextAlignment(.trailing)
-                #if os(iOS)
-                .keyboardType(isEmail ? .emailAddress : (isPhone ? .phonePad : .default))
-                .textInputAutocapitalization(isEmail ? .never : .words)
-                #endif
-                .autocorrectionDisabled(isEmail || isPhone)
-        }
+        email.trimmingCharacters(in: .whitespaces) != (user?.email ?? "").trimmingCharacters(in: .whitespaces) ||
+        firstName.trimmingCharacters(in: .whitespaces) != (user?.firstName ?? "").trimmingCharacters(in: .whitespaces) ||
+        lastName.trimmingCharacters(in: .whitespaces) != (user?.lastName ?? "").trimmingCharacters(in: .whitespaces) ||
+        phone.trimmingCharacters(in: .whitespaces) != (user?.phone ?? "").trimmingCharacters(in: .whitespaces)
     }
 
     private var displayName: String {
-        let first = firstName.trimmingCharacters(in: .whitespaces)
-        let last = lastName.trimmingCharacters(in: .whitespaces)
-        let parts = [first, last].filter { !$0.isEmpty }
+        let parts = [firstName, lastName].map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if !parts.isEmpty { return parts.joined(separator: " ") }
         if let name = user?.fullName, !name.isEmpty { return name }
         return email.isEmpty ? (user?.email ?? "") : email
     }
 
-    private func saveChanges() {
-        guard !isSaving else { return }
-        let (e, f) = (email.trimmingCharacters(in: .whitespaces), firstName.trimmingCharacters(in: .whitespaces))
-        let (l, p) = (lastName.trimmingCharacters(in: .whitespaces), phone.trimmingCharacters(in: .whitespaces))
-        isSaving = true
-        onSaveProfile?(
-            e != user?.email && !e.isEmpty ? e : nil,
-            f, l, p
-        )
-        hasEdits = false
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            isSaving = false
-            saveSuccess = true
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            saveSuccess = false
+    public var body: some View {
+        Section(localizer.string(\CommonStrings.authSectionProfile)) {
+            UserSettingsProfileHeader(
+                user: user, displayName: displayName,
+                displayEmail: email.isEmpty ? (user?.email ?? "") : email, localizer: localizer
+            )
+            UserSettingsProfileFieldRow(
+                title: \CommonStrings.authFieldEmail, symbol: \.envelope,
+                text: $email, localizer: localizer, isEmail: true
+            )
+            UserSettingsProfileFieldRow(
+                title: \CommonStrings.authFieldFirstName, symbol: \.person, text: $firstName, localizer: localizer
+            )
+            UserSettingsProfileFieldRow(
+                title: \CommonStrings.authFieldLastName, symbol: \.person, text: $lastName, localizer: localizer
+            )
+            UserSettingsProfileFieldRow(
+                title: \CommonStrings.authFieldPhoneOptional, symbol: \.phone,
+                text: $phone, localizer: localizer, isPhone: true
+            )
+            UserSettingsProfileSaveRow(
+                localizer: localizer, isSaving: isSaving, saveSuccess: saveSuccess,
+                canSave: (hasEdits || isModified) && (onSaveProfileAsync != nil || onSaveProfile != nil),
+                errorMessage: saveErrorMessage, onSave: saveChanges
+            )
         }
+        .onAuthValueChange(of: user) { newUser in
+            guard let newUser, !hasEdits, !isModified else { return }
+            syncFields(from: newUser)
+        }
+        .onAuthValueChange(of: email) { _ in if !isSyncingFromUser { hasEdits = true } }
+        .onAuthValueChange(of: firstName) { _ in if !isSyncingFromUser { hasEdits = true } }
+        .onAuthValueChange(of: lastName) { _ in if !isSyncingFromUser { hasEdits = true } }
+        .onAuthValueChange(of: phone) { _ in if !isSyncingFromUser { hasEdits = true } }
     }
 }

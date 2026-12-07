@@ -11,6 +11,10 @@ import Supabase
 
 public final class SupabaseManager: Sendable {
 
+    public let url: URL
+    public let publishableKey: String
+    public let globalOptions: SupabaseClientOptions.GlobalOptions
+    public let redirectToURL: URL?
     public let client: SupabaseClient
 
     public init(
@@ -19,6 +23,10 @@ public final class SupabaseManager: Sendable {
         authOptions: SupabaseClientOptions.AuthOptions = .init(),
         globalOptions: SupabaseClientOptions.GlobalOptions = .init()
     ) {
+        self.url = url
+        self.publishableKey = publishableKey
+        self.globalOptions = globalOptions
+        self.redirectToURL = authOptions.redirectToURL
         self.client = SupabaseClient(
             supabaseURL: url,
             supabaseKey: publishableKey,

@@ -1,32 +1,43 @@
 import SwiftUI
+import AuthKit
 import UIComponentsKit
 import DesignTokensKit
 import LocalizationKit
 
 /// Modal sheet for authenticated user password change.
 public struct ChangePasswordSheet: View {
+    enum Step { case verifyCurrent, enterNew }
     public let localizer: any AuthLocalizing
     public let destination: String?
+    public let onVerifyCurrentPassword: ((String) async throws -> Void)?
+    public let onSendResetLink: (() async throws -> Void)?
     public let onChangePassword: ((String, String) async throws -> Void)?
     public let onUpdatePassword: ((String) async throws -> Void)?
     public let onDismiss: () -> Void
-
-    @State private var currentPassword = ""
-    @State private var newPassword = ""
-    @State private var confirmPassword = ""
-    @State private var isSubmitting = false
-    @State private var errorMessage: String?
+    @State var step: Step
+    @State var currentPassword = ""
+    @State var newPassword = ""
+    @State var confirmPassword = ""
+    @State var isSubmitting = false
+    @State var failedAttempts = 0
+    @State var isSendingReset = false
+    @State var resetLinkSent = false
+    @State var errorMessage: String?
 
     public init(
         localizer: (any AuthLocalizing)? = nil, destination: String? = nil,
         onSendResetLink: (() async throws -> Void)? = nil,
+        onVerifyCurrentPassword: ((String) async throws -> Void)? = nil,
         onChangePassword: ((String, String) async throws -> Void)? = nil,
         onUpdatePassword: ((String) async throws -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.localizer = localizer ?? DefaultAuthLocalizer(); self.destination = destination
+        self.onSendResetLink = onSendResetLink; self.onVerifyCurrentPassword = onVerifyCurrentPassword
         self.onChangePassword = onChangePassword; self.onUpdatePassword = onUpdatePassword
         self.onDismiss = onDismiss
+        _step = State(initialValue: (onVerifyCurrentPassword != nil || onChangePassword != nil)
+            ? .verifyCurrent : .enterNew)
     }
 
     public init(
@@ -34,36 +45,37 @@ public struct ChangePasswordSheet: View {
         onSendOTP: (() async throws -> Void)?,
         onChangePassword: ((String, String, String) async throws -> Void)?,
         onUpdatePassword: ((String) async throws -> Void)? = nil,
+        onVerifyCurrentPassword: ((String) async throws -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.init(
             localizer: localizer, destination: destination, onSendResetLink: onSendOTP,
-            onChangePassword: { c, n in
-                if let onChangePassword { try await onChangePassword(c, n, "") } else if let onUpdatePassword {
-                    try await onUpdatePassword(n)
-                }
-            }, onUpdatePassword: onUpdatePassword, onDismiss: onDismiss
+            onVerifyCurrentPassword: onVerifyCurrentPassword,
+            onChangePassword: onChangePassword.map { cb in { c, n in try await cb(c, n, "") } },
+            onUpdatePassword: onUpdatePassword, onDismiss: onDismiss
         )
     }
 
     public var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    AuthSecureInputField(
-                        localizer.string(\CommonStrings.authFieldCurrentPassword),
-                        text: $currentPassword
+                if step == .verifyCurrent {
+                    ChangePasswordVerifyStepView(
+                        localizer: localizer, currentPassword: $currentPassword,
+                        isSubmitting: isSubmitting, errorMessage: errorMessage, onVerify: verifyCurrent
+                    )
+                    if failedAttempts >= 3, onSendResetLink != nil {
+                        ChangePasswordResetSection(
+                            localizer: localizer, destination: destination, isSending: isSendingReset,
+                            resetLinkSent: resetLinkSent, onSendResetLink: sendResetLink
+                        )
+                    }
+                } else {
+                    ChangePasswordNewPasswordStepView(
+                        localizer: localizer, newPassword: $newPassword, confirmPassword: $confirmPassword,
+                        isSubmitting: isSubmitting, errorMessage: errorMessage, onSubmit: submitPassword
                     )
                 }
-                Section {
-                    AuthSecureInputField(localizer.string(\CommonStrings.authFieldNewPassword), text: $newPassword)
-                    AuthSecureInputField(
-                        localizer.string(\CommonStrings.authFieldConfirmPassword),
-                        text: $confirmPassword
-                    )
-                } footer: { Text(localizer.string(\CommonStrings.authInstructionPasswordRequirements)) }
-                if let errorMessage { Section { Text(errorMessage).foregroundStyle(\.red).font(\.caption) } }
-                Section { submitButton }
             }
             .scrollContentBackground(.hidden).background(\.background)
             .navigationTitle(localizer.string(\CommonStrings.authTitleChangePassword))
@@ -77,50 +89,5 @@ public struct ChangePasswordSheet: View {
                 }
             }
         }.background(\.background).applyModalSheetStyle()
-    }
-
-    private var submitButton: some View {
-        Button {
-            submitPassword()
-        } label: {
-            HStack {
-                Spacer()
-                if isSubmitting {
-                    ProgressView()
-                } else {
-                    Text(localizer.string(\CommonStrings.authButtonUpdatePassword))
-                        .font(.headline).fontWeight(.semibold)
-                }
-                Spacer()
-            }
-            .frame(minHeight: \.touchTargetSpacious)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(BrandPalette.current.onAction)
-        .background(BrandPalette.current.action, in: RoundedRectangle(cornerRadius: \.cardRadius))
-        .opacity(!isValid || isSubmitting ? \.p0_4 : \.p1_0)
-        .disabled(!isValid || isSubmitting)
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
-    }
-
-    private var isValid: Bool {
-        !currentPassword.isEmpty && newPassword.count >= 8 && newPassword == confirmPassword
-    }
-
-    private func submitPassword() {
-        guard isValid else { return }
-        isSubmitting = true; errorMessage = nil
-        Task {
-            do {
-                if let onChangePassword { try await onChangePassword(currentPassword, newPassword) } else if let onUpdatePassword {
-                    try await onUpdatePassword(newPassword)
-                }
-                isSubmitting = false; onDismiss()
-            } catch {
-                isSubmitting = false; errorMessage = error.localizedDescription
-            }
-        }
     }
 }

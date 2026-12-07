@@ -4,9 +4,26 @@ import Supabase
 
 public actor SupabaseAuthBackend: AuthBackend {
     let client: SupabaseClient
+    let projectURL: URL?
+    let publishableKey: String?
+    let globalOptions: SupabaseClientOptions.GlobalOptions
+    let redirectToURL: URL?
 
-    public init(manager: SupabaseManager) { self.client = manager.client }
-    public init(client: SupabaseClient) { self.client = client }
+    public init(manager: SupabaseManager) {
+        self.client = manager.client
+        self.projectURL = manager.url
+        self.publishableKey = manager.publishableKey
+        self.globalOptions = manager.globalOptions
+        self.redirectToURL = manager.redirectToURL
+    }
+
+    public init(client: SupabaseClient) {
+        self.client = client
+        self.projectURL = nil
+        self.publishableKey = nil
+        self.globalOptions = .init()
+        self.redirectToURL = nil
+    }
 
     public func signIn(email: String, password: String) async throws -> AuthUser {
         let session = try await client.auth.signIn(email: email, password: password)
@@ -20,16 +37,57 @@ public actor SupabaseAuthBackend: AuthBackend {
 
     public func currentUser() async throws -> AuthUser? {
         do {
-            _ = try await client.auth.session
+            let localSession = try await client.auth.session
             do {
                 let user = try await client.auth.user()
                 return Self.makeAuthUser(from: user)
+            } catch AuthError.sessionMissing {
+                return nil
+            } catch let error as AuthError where Self.isSessionRevokedError(error) {
+                try? await client.auth.signOut(scope: .local)
+                return nil
             } catch {
-                let session = try await client.auth.session
-                return Self.makeAuthUser(from: session.user)
+                return Self.makeAuthUser(from: localSession.user)
             }
         } catch AuthError.sessionMissing {
             return nil
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            try? await client.auth.signOut(scope: .local)
+            return nil
+        }
+    }
+
+    public func validateSession() async throws -> AuthUser? {
+        let localSession: Session
+        do {
+            localSession = try await client.auth.session
+        } catch AuthError.sessionMissing {
+            return nil
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            try? await client.auth.signOut(scope: .local)
+            return nil
+        } catch let urlError as URLError {
+            if let cached = client.auth.currentUser {
+                return Self.makeAuthUser(from: cached)
+            }
+            throw urlError
+        }
+
+        do {
+            let serverUser = try await client.auth.user()
+            let resolvedServerUser = Self.makeAuthUser(from: serverUser)
+            let resolvedLocalUser = Self.makeAuthUser(from: localSession.user)
+            if resolvedServerUser != resolvedLocalUser {
+                _ = try? await client.auth.refreshSession()
+            }
+            return resolvedServerUser
+        } catch AuthError.sessionMissing {
+            return nil
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            try? await client.auth.signOut(scope: .local)
+            return nil
+        } catch is URLError {
+            return Self.makeAuthUser(from: localSession.user)
         }
     }
 
@@ -39,6 +97,10 @@ public actor SupabaseAuthBackend: AuthBackend {
 
     public func signOut() async throws {
         try await client.auth.signOut(scope: .local)
+    }
+
+    public func signOutGlobal() async throws {
+        try await client.auth.signOut(scope: .global)
     }
 
     public func deleteAccount() async throws {
@@ -67,7 +129,7 @@ public actor SupabaseAuthBackend: AuthBackend {
     }
 
     public func requestPasswordReset(email: String) async throws {
-        try await client.auth.resetPasswordForEmail(email)
+        try await client.auth.resetPasswordForEmail(email, redirectTo: redirectToURL)
     }
 
     public func updatePassword(_ password: String) async throws {
@@ -80,37 +142,31 @@ public actor SupabaseAuthBackend: AuthBackend {
         var data: [String: AnyJSON] = [:]
         if let firstName { data["first_name"] = .string(firstName) }
         if let lastName { data["last_name"] = .string(lastName) }
-        if let firstName, let lastName { data["full_name"] = .string("\(firstName) \(lastName)") }
+        if firstName != nil || lastName != nil {
+            let combined = [firstName, lastName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            data["full_name"] = .string(combined)
+            if combined.isEmpty {
+                data["name"] = .string("")
+            }
+        }
         let cleanPhone = phone?.trimmingCharacters(in: .whitespacesAndNewlines)
         let phoneToUpdate = (cleanPhone?.isEmpty == false) ? cleanPhone : nil
         if let phoneToUpdate {
             data["phone"] = .string(phoneToUpdate)
             data["phone_number"] = .string(phoneToUpdate)
         } else if phone != nil {
-            data["phone"] = .null
-            data["phone_number"] = .null
+            data["phone"] = .string("")
+            data["phone_number"] = .string("")
         }
         let cleanEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines)
         let emailToUpdate = (cleanEmail?.isEmpty == false) ? cleanEmail : nil
-        var returnedUser: AuthUser
-        do {
-            let attrs = UserAttributes(email: emailToUpdate, phone: phoneToUpdate, data: data.isEmpty ? nil : data)
-            let updatedUser = try await client.auth.update(user: attrs)
-            returnedUser = Self.makeAuthUser(from: updatedUser)
-        } catch {
-            let fallback = UserAttributes(email: emailToUpdate, data: data.isEmpty ? nil : data)
-            let updatedUser = try await client.auth.update(user: fallback)
-            returnedUser = Self.makeAuthUser(from: updatedUser)
-        }
-        let finalFirst = (firstName?.isEmpty == false) ? firstName : returnedUser.firstName
-        let finalLast = (lastName?.isEmpty == false) ? lastName : returnedUser.lastName
-        let finalPhone = phoneToUpdate ?? returnedUser.phone
-        returnedUser = AuthUser(
-            id: returnedUser.id, email: returnedUser.email, firstName: finalFirst,
-            lastName: finalLast, phone: finalPhone, provider: returnedUser.provider
-        )
+        let attrs = UserAttributes(email: emailToUpdate, data: data.isEmpty ? nil : data)
+        let updatedUser = try await client.auth.update(user: attrs)
         _ = try? await client.auth.refreshSession()
-        return returnedUser
+        return Self.makeAuthUser(from: updatedUser)
     }
 
     public func updateProfile(firstName: String?, lastName: String?, phone: String?) async throws -> AuthUser {
@@ -118,8 +174,59 @@ public actor SupabaseAuthBackend: AuthBackend {
     }
 
     public func handleCallback(_ url: URL) async throws -> AuthUser {
-        let session = try await client.auth.session(from: url)
-        return Self.makeAuthUser(from: session.user)
+        let params = Self.extractCallbackParams(from: url)
+        if params["error"] != nil || params["error_code"] != nil || params["error_description"] != nil {
+            let detail = params["error_description"] ?? params["error_code"] ?? params["error"] ?? "Invalid link"
+            throw AuthBackendError.resetLinkInvalidOrExpired(message: detail)
+        }
+
+        if let tokenHash = params["token_hash"], !tokenHash.isEmpty {
+            do {
+                let response = try await client.auth.verifyOTP(
+                    tokenHash: tokenHash,
+                    type: Self.emailOTPType(from: params["type"])
+                )
+                return Self.makeAuthUser(from: response.user)
+            } catch let error as AuthError {
+                throw Self.mapCallbackAuthError(error)
+            }
+        }
+
+        if params["code"] != nil {
+            do {
+                let session = try await client.auth.session(from: url)
+                return Self.makeAuthUser(from: session.user)
+            } catch let error as AuthError {
+                throw Self.mapCallbackAuthError(error)
+            }
+        }
+
+        if let accessToken = params["access_token"], !accessToken.isEmpty,
+           let refreshToken = params["refresh_token"], !refreshToken.isEmpty {
+            do {
+                let session = try await client.auth.session(from: url)
+                return Self.makeAuthUser(from: session.user)
+            } catch AuthError.pkceGrantCodeExchange {
+                do {
+                    let session = try await client.auth.setSession(
+                        accessToken: accessToken,
+                        refreshToken: refreshToken
+                    )
+                    return Self.makeAuthUser(from: session.user)
+                } catch let error as AuthError {
+                    throw Self.mapCallbackAuthError(error)
+                }
+            } catch let error as AuthError {
+                throw Self.mapCallbackAuthError(error)
+            }
+        }
+
+        do {
+            let session = try await client.auth.session(from: url)
+            return Self.makeAuthUser(from: session.user)
+        } catch let error as AuthError {
+            throw Self.mapCallbackAuthError(error)
+        }
     }
 
     public func signIn(provider: AuthProvider, redirectTo: URL) async throws -> AuthUser {
@@ -133,23 +240,32 @@ public actor SupabaseAuthBackend: AuthBackend {
         return Self.makeAuthUser(from: session.user)
     }
 
-    private static func makeAuthUser(from user: User) -> AuthUser {
-        var firstName: String?
-        var lastName: String?
+    static func makeAuthUser(from user: User) -> AuthUser {
         let meta = user.userMetadata
-        if case .string(let first) = meta["first_name"] { firstName = first }
-        if case .string(let last) = meta["last_name"] { lastName = last }
-        if firstName == nil && lastName == nil {
-            if case .string(let full) = meta["full_name"] ?? meta["name"] {
+        let hasExplicitNameKey = meta["first_name"] != nil || meta["last_name"] != nil
+        var firstName = nonEmptyMetaString(meta["first_name"])
+        var lastName = nonEmptyMetaString(meta["last_name"])
+        if !hasExplicitNameKey {
+            if let full = nonEmptyMetaString(meta["full_name"] ?? meta["name"]) {
                 let parts = full.split(separator: " ", maxSplits: 1).map(String.init)
-                firstName = parts.first; if parts.count > 1 { lastName = parts.last }
+                firstName = parts.first
+                if parts.count > 1 { lastName = parts.last }
             }
         }
-        var phone = user.phone
-        if phone == nil || phone?.isEmpty == true,
-           case .string(let metaPhone) = meta["phone"] ?? meta["phone_number"] {
+
+        let metaPhone = nonEmptyMetaString(meta["phone"]) ?? nonEmptyMetaString(meta["phone_number"])
+        let hasMetaPhoneKey = meta["phone"] != nil || meta["phone_number"] != nil
+        let phone: String?
+        if let metaPhone {
             phone = metaPhone
+        } else if hasMetaPhoneKey {
+            phone = nil
+        } else if let rawPhone = user.phone, !rawPhone.isEmpty {
+            phone = rawPhone
+        } else {
+            phone = nil
         }
+
         var provider: String?
         if case .string(let prov) = user.appMetadata["provider"] {
             provider = prov
@@ -161,5 +277,88 @@ public actor SupabaseAuthBackend: AuthBackend {
             id: user.id, email: user.email, firstName: firstName,
             lastName: lastName, phone: phone, provider: provider
         )
+    }
+
+    private static func nonEmptyMetaString(_ json: AnyJSON?) -> String? {
+        guard case .string(let value) = json else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : value
+    }
+
+    private static func isSessionRevokedError(_ error: AuthError) -> Bool {
+        switch error {
+        case .sessionMissing, .jwtVerificationFailed:
+            return true
+        case .api(_, let errorCode, _, let response):
+            if response.statusCode == 401 || response.statusCode == 403 {
+                return true
+            }
+            let revokedCodes: Set<ErrorCode> = [
+                .sessionNotFound, .sessionExpired, .invalidJWT, .badJWT,
+                .userNotFound, .userBanned, .refreshTokenNotFound,
+                .refreshTokenAlreadyUsed, .noAuthorization
+            ]
+            return revokedCodes.contains(errorCode)
+        default:
+            return false
+        }
+    }
+
+    private static func mapCallbackAuthError(_ error: AuthError) -> any Error {
+        switch error {
+        case .pkceGrantCodeExchange(let message, _, _),
+             .implicitGrantRedirect(let message),
+             .jwtVerificationFailed(let message):
+            return AuthBackendError.resetLinkInvalidOrExpired(message: message)
+        case .sessionMissing:
+            return AuthBackendError.resetLinkInvalidOrExpired(message: error.message)
+        case .api(let message, let errorCode, _, let response):
+            let callbackCodes: Set<ErrorCode> = [
+                .otpExpired, .flowStateExpired, .flowStateNotFound,
+                .badCodeVerifier, .sessionExpired, .sessionNotFound,
+                .invalidJWT, .badJWT
+            ]
+            if callbackCodes.contains(errorCode) || [400, 401, 403, 404, 422].contains(response.statusCode) {
+                return AuthBackendError.resetLinkInvalidOrExpired(message: message)
+            }
+            return error
+        default:
+            return error
+        }
+    }
+
+    private static func emailOTPType(from rawType: String?) -> EmailOTPType {
+        switch rawType?.lowercased() {
+        case "email": return .email
+        case "magiclink": return .magiclink
+        case "signup": return .signup
+        case "invite": return .invite
+        case "email_change": return .emailChange
+        default: return .recovery
+        }
+    }
+
+    private static func extractCallbackParams(from url: URL) -> [String: String] {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        if let fragment = components.percentEncodedFragment {
+            for (name, value) in parseFormPairs(fragment) { result[name] = value }
+        }
+        if let query = components.percentEncodedQuery {
+            for (name, value) in parseFormPairs(query) { result[name] = value }
+        }
+        return result
+    }
+
+    private static func parseFormPairs(_ encoded: String) -> [(String, String)] {
+        encoded.split(separator: "&").compactMap { pair in
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[1].isEmpty else { return nil }
+            let key = parts[0].replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(parts[0])
+            let val = parts[1].replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(parts[1])
+            return (key, val)
+        }
     }
 }

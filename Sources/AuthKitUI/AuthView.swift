@@ -99,7 +99,11 @@ public struct AuthView: View {
             .environment(\.layoutDirection, localizer.isRightToLeft ? .rightToLeft : .leftToRight)
             .onAuthValueChange(of: session.isPasswordRecovery) { recovering in
                 password = ""; confirmation = ""
-                if recovering { session.clearNotice() }
+                if recovering {
+                    session.clearNotice()
+                } else if initialScreen == .login {
+                    mode = .login
+                }
             }
             .onDisappear { password = ""; confirmation = "" }
     }
@@ -152,7 +156,10 @@ public struct AuthView: View {
                         }
                     }
                     if mode != .forgot || session.semanticNotice != .passwordResetSent {
-                        Button(mode == .login ? localizer.string("auth.button.create_an_account") : localizer.string("auth.button.back_to_sign_in")) {
+                        let switchTitle = mode == .login
+                            ? localizer.string("auth.button.create_an_account")
+                            : localizer.string("auth.button.back_to_sign_in")
+                        Button(switchTitle) {
                             changeMode(mode == .login ? .signup : .login)
                         }
                         .disabled(session.isLoading)
@@ -196,7 +203,10 @@ public struct AuthView: View {
 
     private var formFields: some View {
         VStack(alignment: .leading, spacing: \.sixteen) {
-            Text(session.isPasswordRecovery ? localizer.string("auth.title.choose_new_password") : mode.localizedTitle(using: localizer)).font(.title2.bold())
+            let headerTitle = session.isPasswordRecovery
+                ? localizer.string("auth.title.choose_new_password")
+                : mode.localizedTitle(using: localizer)
+            Text(headerTitle).font(.title2.bold())
             if !session.isPasswordRecovery {
                 if mode == .forgot {
                     Text(localizer.string("auth.instruction.reset_email_sent"))

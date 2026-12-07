@@ -19,10 +19,23 @@ public protocol AuthBackend: Sendable {
     func verifyPasswordResetOTP(email: String?, phone: String?, token: String) async throws
     func changePassword(currentPassword: String, newPassword: String, otpCode: String) async throws
     func changePassword(currentPassword: String, newPassword: String) async throws
+    func verifyCurrentPassword(_ password: String) async throws
+    func signOutGlobal() async throws
+    func validateSession() async throws -> AuthUser?
 }
 
 public extension AuthBackend {
     func requestPasswordReset(email: String) async throws {}
+
+    func verifyCurrentPassword(_ password: String) async throws {}
+
+    func signOutGlobal() async throws {
+        try await signOut()
+    }
+
+    func validateSession() async throws -> AuthUser? {
+        try await currentUser()
+    }
 
     func updateProfile(firstName: String?, lastName: String?, phone: String?) async throws -> AuthUser {
         try await updateProfile(email: nil, firstName: firstName, lastName: lastName, phone: phone)

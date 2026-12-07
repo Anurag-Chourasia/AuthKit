@@ -4,8 +4,8 @@
     "version": "1.27.0"
   },
   "localizationkit": {
-    "revision": "c8f12d4e2c81f98e9d2749d9fbacec0b767e2459",
-    "version": "0.12.0"
+    "revision": "75c5bbd807fb270e1b5fd48b17e74c2f682b09ee",
+    "version": "0.12.1"
   },
   "supabase-swift": {
     "revision": "63fa5a8c650fad12a14543186024bd3214a65d9c",

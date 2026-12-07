@@ -21,8 +21,31 @@ public enum AuthSessionError: String, CaseIterable, Equatable, Sendable {
     case networkUnreachable = "errors.network_unreachable"
     case invalidCredentials = "errors.invalid_credentials"
     case sessionExpired = "errors.session_expired"
+    case invalidCurrentPassword = "errors.invalid_current_password"
+    case resetLinkExpired = "errors.reset_link_expired"
     case accountDeletionFailed = "errors.account_deletion_failed"
     case generic = "errors.generic"
 
     public var localizationKey: String { rawValue }
+}
+
+/// Typed backend errors translated into semantic session failures without leaking vendor SDK types.
+public enum AuthBackendError: Error, LocalizedError, Equatable, Sendable {
+    case invalidCurrentPassword
+    case resetLinkInvalidOrExpired(message: String)
+    case sessionRevoked
+    case missingEmail
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidCurrentPassword:
+            return AuthSessionError.invalidCurrentPassword.localizationKey
+        case .resetLinkInvalidOrExpired:
+            return AuthSessionError.resetLinkExpired.localizationKey
+        case .sessionRevoked:
+            return AuthSessionError.sessionExpired.localizationKey
+        case .missingEmail:
+            return AuthSessionError.generic.localizationKey
+        }
+    }
 }
