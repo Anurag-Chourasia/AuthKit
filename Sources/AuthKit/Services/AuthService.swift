@@ -32,6 +32,15 @@ public final class AuthService: Sendable {
             currentPassword: currentPassword, newPassword: newPassword
         )
     }
+    public func verifyCurrentPassword(_ password: String) async throws {
+        try await backend.verifyCurrentPassword(password)
+    }
+    public func signOutGlobal() async throws {
+        try await backend.signOutGlobal()
+    }
+    public func validateSession() async throws -> AuthUser? {
+        try await backend.validateSession()
+    }
     public func signIn(provider: AuthProvider, redirectTo: URL) async throws -> AuthUser {
         try await backend.signIn(provider: provider, redirectTo: redirectTo)
     }

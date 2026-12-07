@@ -64,17 +64,24 @@ final class SupabaseBackendCoverageTests: XCTestCase {
     }
     """.utf8)
 
-    private let emptyMetadataUserJSON = Data("""
+    private let clearedMetadataUserJSON = Data("""
     {
       "id": "f33d3ec9-a2ee-47c4-80e1-5bd919f3d8b8",
       "aud": "authenticated",
       "role": "authenticated",
       "email": "cleared@example.com",
-      "phone": "",
+      "phone": "+15559999",
       "app_metadata": {
         "provider": "email"
       },
-      "user_metadata": {},
+      "user_metadata": {
+        "first_name": "",
+        "last_name": "",
+        "full_name": "",
+        "name": "",
+        "phone": "",
+        "phone_number": ""
+      },
       "created_at": "2022-03-30T10:33:41.005433Z",
       "updated_at": "2022-03-30T10:33:41.022688Z"
     }
@@ -129,20 +136,16 @@ final class SupabaseBackendCoverageTests: XCTestCase {
     }
 
     func testRequestPasswordResetWithoutRedirectAndUpdateProfilePaths() async throws {
-        var putAttempt = 0
+        var putRequests: [URLRequest] = []
         MockSupabaseURLProtocol.requestHandler = { request in
             let path = request.url?.path ?? ""
             if path.hasSuffix("/recover") {
                 return (self.makeResponse(for: request), Data("{}".utf8))
             }
             if path.hasSuffix("/user") && request.httpMethod == "PUT" {
-                putAttempt += 1
-                if putAttempt == 2 {
-                    let err = Data("{\"error\":\"sms_disabled\",\"message\":\"no phone\"}".utf8)
-                    return (self.makeResponse(for: request, statusCode: 400), err)
-                }
-                if putAttempt >= 4 {
-                    return (self.makeResponse(for: request), self.emptyMetadataUserJSON)
+                putRequests.append(request)
+                if putRequests.count == 2 {
+                    return (self.makeResponse(for: request), self.clearedMetadataUserJSON)
                 }
                 return (self.makeResponse(for: request), self.updatedUserJSON)
             }
@@ -162,15 +165,19 @@ final class SupabaseBackendCoverageTests: XCTestCase {
         XCTAssertEqual(firstUpdate.firstName, "Grace")
         XCTAssertEqual(firstUpdate.lastName, "Hopper")
         XCTAssertEqual(firstUpdate.phone, "+15550123")
+        XCTAssertEqual(putRequests.count, 1)
 
-        let fallbackUpdate = try await backend.updateProfile(
-            email: "new@example.com",
-            firstName: "Alan",
-            lastName: "Turing",
+        let clearedUpdate = try await backend.updateProfile(
+            email: "cleared@example.com",
+            firstName: "",
+            lastName: "",
             phone: "   "
         )
-        XCTAssertEqual(fallbackUpdate.firstName, "Alan")
-        XCTAssertEqual(fallbackUpdate.lastName, "Turing")
+        XCTAssertEqual(putRequests.count, 2)
+        XCTAssertEqual(clearedUpdate.email, "cleared@example.com")
+        XCTAssertNil(clearedUpdate.firstName)
+        XCTAssertNil(clearedUpdate.lastName)
+        XCTAssertNil(clearedUpdate.phone)
     }
 
     func testPasswordResetOTPVerifyAndChangePasswordPaths() async throws {
