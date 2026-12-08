@@ -436,6 +436,69 @@ final class CrossAppSSOAndIsolationTests: XCTestCase {
         XCTAssertEqual(showBook.semanticError, .ssoFailed)
     }
 
+    func testUnavailableCallbackOnlyRemovesSessionForMatchingPendingRequest() async throws {
+        let clock = MutableClock(Date(timeIntervalSince1970: 7_000_000))
+        let broker = InMemoryCrossAppSSOStore()
+        let pendingStore = InMemoryPendingSSORequestStore()
+        let manager = SessionManager(
+            authService: AuthService(backend: SSOSpyBackend()),
+            appID: .showBook,
+            ssoBroker: broker,
+            pendingSSORequestStore: pendingStore,
+            now: { clock.now() }
+        )
+        try broker.recordActiveSession(EcosystemAppSessionRecord(appID: .myTV, userID: UUID()))
+
+        func unavailableCallback(state: String, source: String? = nil) throws -> URL {
+            var components = URLComponents()
+            components.scheme = "showbook-auth"
+            components.host = "sso"
+            components.path = "/callback"
+            components.queryItems = [
+                URLQueryItem(name: "error", value: "unavailable"),
+                URLQueryItem(name: "state", value: state)
+            ]
+            if let source {
+                components.queryItems?.append(URLQueryItem(name: "source", value: source))
+            }
+            return try XCTUnwrap(components.url)
+        }
+
+        await manager.handleCallback(try unavailableCallback(state: "unsolicited", source: "mytv"))
+        XCTAssertNotNil(try broker.activeSession(for: .myTV))
+
+        await manager.beginCrossAppSignIn(via: .myTV) { _ in true }
+        let wrongState = try XCTUnwrap(pendingStore.load())
+        await manager.handleCallback(try unavailableCallback(state: "wrong", source: "mytv"))
+        XCTAssertEqual(pendingStore.load(), wrongState)
+        XCTAssertNotNil(try broker.activeSession(for: .myTV))
+
+        await manager.beginCrossAppSignIn(via: .myTV) { _ in true }
+        let wrongSource = try XCTUnwrap(pendingStore.load())
+        await manager.handleCallback(
+            try unavailableCallback(state: wrongSource.state, source: "motivationdaily")
+        )
+        XCTAssertEqual(pendingStore.load(), wrongSource)
+        XCTAssertNotNil(try broker.activeSession(for: .myTV))
+
+        await manager.beginCrossAppSignIn(via: .myTV) { _ in true }
+        let expiredPending = try XCTUnwrap(pendingStore.load())
+        clock.advance(by: SessionManager.pendingSSOTTL + 1)
+        await manager.handleCallback(
+            try unavailableCallback(state: expiredPending.state, source: expiredPending.sourceAppID.rawValue)
+        )
+        XCTAssertEqual(pendingStore.load(), expiredPending)
+        XCTAssertNotNil(try broker.activeSession(for: .myTV))
+
+        await manager.beginCrossAppSignIn(via: .myTV) { _ in true }
+        let validPending = try XCTUnwrap(pendingStore.load())
+        await manager.handleCallback(
+            try unavailableCallback(state: validPending.state)
+        )
+        XCTAssertNil(try broker.activeSession(for: .myTV))
+        XCTAssertNotEqual(wrongState.state, wrongSource.state)
+    }
+
     func testAdditionalSSOEdgeCasesAndModelsCoverage() async throws {
         // EcosystemAppID helpers + JWT extraction edge cases
         XCTAssertEqual(EcosystemAppID.infer(fromBundleIdentifier: "com.anurag.myTV"), .myTV)
@@ -485,10 +548,12 @@ final class CrossAppSSOAndIsolationTests: XCTestCase {
             now: { clock.now() }
         )
         let showBookBackend = SSOSpyBackend()
+        let pendingStore = InMemoryPendingSSORequestStore()
         let showBook = SessionManager(
             authService: AuthService(backend: showBookBackend),
             appID: .showBook,
             ssoBroker: broker,
+            pendingSSORequestStore: pendingStore,
             now: { clock.now() }
         )
         await myTV.restoreSession()
@@ -501,7 +566,8 @@ final class CrossAppSSOAndIsolationTests: XCTestCase {
 
         await showBook.beginCrossAppSignIn(via: .myTV) { _ in true }
         await showBook.handleCallback(URL(string: "showbook-auth://sso/callback?error=unavailable&state=x")!)
-        XCTAssertEqual(showBook.semanticError, .ssoUnavailable)
+        XCTAssertEqual(showBook.semanticError, .ssoFailed)
+        XCTAssertNotNil(pendingStore.load())
 
         await showBook.handleCallback(URL(string: "showbook-auth://sso/callback?error=other&state=x")!)
         XCTAssertEqual(showBook.semanticError, .ssoFailed)

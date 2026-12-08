@@ -202,25 +202,31 @@ extension SessionManager {
     func handleSSOCallback(_ url: URL) async {
         let params = CallbackURLParser.parseParams(from: url)
         let pending = pendingSSORequestStore.load()
-        pendingSSORequestStore.clear()
 
         if let error = params["error"] {
             if error == "cancelled" {
+                pendingSSORequestStore.clear()
                 return
             }
             if error == "unavailable" {
-                if let sourceRaw = params["source"], let sourceApp = EcosystemAppID(rawValue: sourceRaw) {
-                    try? ssoBroker?.removeActiveSession(for: sourceApp)
-                } else if let pending {
-                    try? ssoBroker?.removeActiveSession(for: pending.sourceAppID)
+                guard let pending,
+                      !pending.isExpired(at: now(), ttl: Self.pendingSSOTTL),
+                      params["state"] == pending.state,
+                      params["source"].map({ $0 == pending.sourceAppID.rawValue }) ?? true else {
+                    setAuthFeedbackError(.ssoFailed)
+                    return
                 }
+                pendingSSORequestStore.clear()
+                try? ssoBroker?.removeActiveSession(for: pending.sourceAppID)
                 setAuthFeedbackError(.ssoUnavailable)
                 return
             }
+            pendingSSORequestStore.clear()
             setAuthFeedbackError(.ssoFailed)
             return
         }
 
+        pendingSSORequestStore.clear()
         let currentNow = now()
         guard let pending,
               !pending.isExpired(at: currentNow, ttl: Self.pendingSSOTTL),
