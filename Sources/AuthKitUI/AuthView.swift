@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import AuthKit
 import DesignTokensKit
 import UIComponentsKit
@@ -46,10 +49,15 @@ public struct AuthView: View {
     private let providers: [AuthProvider]
     private let initialScreen: AuthScreen
     private let localizer: any AuthLocalizing
+    private let canOpenURL: ((URL) -> Bool)?
+    private let customOpenURL: ((URL) async -> Bool)?
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var mode: Mode = .login
     @State private var email = ""
     @State private var password = ""
     @State private var confirmation = ""
+    @State private var availableSSOApps: [EcosystemAppID] = []
 
     private enum Mode: String {
         case login, signup, forgot
@@ -66,10 +74,32 @@ public struct AuthView: View {
                 providers: [AuthProvider] = [], palette: BrandPalette? = nil,
                 initialScreen: AuthScreen = .login, initialEmail: String = "",
                 localizer: (any AuthLocalizing)? = nil) {
+        self.init(
+            session: session,
+            brand: brand,
+            redirectTo: redirectTo,
+            providers: providers,
+            palette: palette,
+            initialScreen: initialScreen,
+            initialEmail: initialEmail,
+            localizer: localizer,
+            canOpenURL: nil,
+            customOpenURL: nil
+        )
+    }
+
+    init(session: SessionManager, brand: AuthBrand, redirectTo: URL,
+         providers: [AuthProvider] = [], palette: BrandPalette? = nil,
+         initialScreen: AuthScreen = .login, initialEmail: String = "",
+         localizer: (any AuthLocalizing)? = nil,
+         canOpenURL: ((URL) -> Bool)?,
+         customOpenURL: ((URL) async -> Bool)?) {
         self.palette = palette ?? brand.palette
         self.session = session; self.brand = brand; self.redirectTo = redirectTo; self.providers = providers
         self.initialScreen = initialScreen
         self.localizer = localizer ?? DefaultAuthLocalizer()
+        self.canOpenURL = canOpenURL
+        self.customOpenURL = customOpenURL
         _mode = State(initialValue: initialScreen == .passwordReset ? .forgot : .login)
         _email = State(initialValue: initialEmail)
     }
@@ -106,6 +136,13 @@ public struct AuthView: View {
                 }
             }
             .onDisappear { password = ""; confirmation = "" }
+            .onAppear { refreshAvailableSSOApps() }
+            .onAuthValueChange(of: scenePhase) { newPhase in
+                if newPhase == .active { refreshAvailableSSOApps() }
+            }
+            .onAuthValueChange(of: mode) { newMode in
+                if newMode == .login { refreshAvailableSSOApps() }
+            }
     }
 
     private var submitTitle: String {
@@ -136,7 +173,7 @@ public struct AuthView: View {
                         Button(localizer.string("auth.title.reset_password")) { changeMode(.forgot) }
                             .accessibilityIdentifier(.authForgotPassword)
                             .disabled(session.isLoading)
-                        if !providers.isEmpty {
+                        if !providers.isEmpty || !availableSSOApps.isEmpty {
                             HStack(spacing: \.twelve) {
                                 Rectangle().frame(height: \.p1)
                                 Text(localizer.string("auth.or_continue_with")).font(.caption).fixedSize()
@@ -145,8 +182,23 @@ public struct AuthView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                             VStack(spacing: \.twelve) {
+                                if !availableSSOApps.isEmpty {
+                                    AuthSSOButtonsSection(
+                                        apps: availableSSOApps,
+                                        isLoading: session.isLoading,
+                                        palette: palette,
+                                        localizer: localizer
+                                    ) { app in
+                                        password = ""; confirmation = ""
+                                        Task { await session.beginCrossAppSignIn(via: app, openURL: openURLAsync) }
+                                    }
+                                }
                                 ForEach(providers, id: \.self) { provider in
-                                    ProviderSignInButton(provider: provider, isLoading: session.isLoading, localizer: localizer) {
+                                    ProviderSignInButton(
+                                        provider: provider,
+                                        isLoading: session.isLoading,
+                                        localizer: localizer
+                                    ) {
                                         password = ""; confirmation = ""
                                         Task { await session.signIn(provider: provider, redirectTo: redirectTo) }
                                     }
@@ -282,6 +334,31 @@ public struct AuthView: View {
         case .login: await session.signIn(email: address, password: secret)
         case .signup: await session.signUp(email: address, password: secret)
         case .forgot: await session.requestPasswordReset(email: address, redirectTo: redirectTo)
+        }
+    }
+
+    private func refreshAvailableSSOApps() {
+        let checker: (URL) -> Bool
+        if let canOpenURL {
+            checker = canOpenURL
+        } else {
+            #if canImport(UIKit) && !os(watchOS)
+            checker = { UIApplication.shared.canOpenURL($0) }
+            #else
+            checker = { _ in true }
+            #endif
+        }
+        availableSSOApps = session.availableSSOApps(canOpenURL: checker)
+    }
+
+    private func openURLAsync(_ url: URL) async -> Bool {
+        if let customOpenURL {
+            return await customOpenURL(url)
+        }
+        return await withCheckedContinuation { continuation in
+            openURL(url) { accepted in
+                continuation.resume(returning: accepted)
+            }
         }
     }
 }

@@ -66,6 +66,7 @@ extension SupabaseAuthBackend {
                     )
                 )
                 _ = try await ephemeralClient.auth.signIn(email: email, password: password)
+                try? await ephemeralClient.auth.signOut(scope: .local)
             } else {
                 _ = try await client.auth.signIn(email: email, password: password)
             }

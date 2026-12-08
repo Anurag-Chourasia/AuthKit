@@ -21,6 +21,9 @@ public protocol AuthBackend: Sendable {
     func changePassword(currentPassword: String, newPassword: String) async throws
     func verifyCurrentPassword(_ password: String) async throws
     func signOutGlobal() async throws
+    func signOutOthers() async throws
+    func signInWithSSOTicket(_ ticket: SSOHandoffTicket) async throws -> AuthUser
+    func currentSessionSnapshot() async throws -> AuthSessionSnapshot?
     func validateSession() async throws -> AuthUser?
 }
 
@@ -31,6 +34,16 @@ public extension AuthBackend {
 
     func signOutGlobal() async throws {
         try await signOut()
+    }
+
+    func signOutOthers() async throws {}
+
+    func signInWithSSOTicket(_ ticket: SSOHandoffTicket) async throws -> AuthUser {
+        throw SSOError.sourceUnavailable
+    }
+
+    func currentSessionSnapshot() async throws -> AuthSessionSnapshot? {
+        nil
     }
 
     func validateSession() async throws -> AuthUser? {

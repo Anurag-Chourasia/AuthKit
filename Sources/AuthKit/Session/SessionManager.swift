@@ -6,6 +6,8 @@ import Combine
 @MainActor
 public final class SessionManager: ObservableObject {
     public static let pendingRecoveryTTL: TimeInterval = 3600
+    public static let pendingSSOTTL: TimeInterval = 120
+    public static let ssoTicketTTL: TimeInterval = 60
 
     @Published public private(set) var state: AuthState = .loading
     @Published public private(set) var isLoading = false
@@ -17,13 +19,18 @@ public final class SessionManager: ObservableObject {
     @Published public private(set) var pendingPasswordRecovery = false
     @Published public var isAccountPresented = false
 
-    private let authService: AuthService
+    let authService: AuthService
+    let appID: EcosystemAppID?
+    let ssoBroker: (any CrossAppSSOBroking)?
+    let sessionTimestampStore: any SessionTimestampStoring
+    let pendingSSORequestStore: any PendingSSORequestStoring
+    let now: @Sendable () -> Date
+
     private let pendingRecoveryStore: any PendingPasswordRecoveryStoring
-    private let now: @Sendable () -> Date
     private var observation: Task<Void, Never>?
     private var activeValidationTask: Task<Void, Never>?
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
-    private var revision = 0
+    var revision = 0
     private var callbackGeneration = 0
     private var isHandlingCallback = false
     private var callbackObservedPasswordRecovery = false
@@ -32,9 +39,15 @@ public final class SessionManager: ObservableObject {
         authService: AuthService,
         storageKey: String? = nil,
         pendingRecoveryStore: (any PendingPasswordRecoveryStoring)? = nil,
+        appID: EcosystemAppID? = nil,
+        sessionTimestampStore: (any SessionTimestampStoring)? = nil,
+        ssoBroker: (any CrossAppSSOBroking)? = nil,
+        pendingSSORequestStore: (any PendingSSORequestStoring)? = nil,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.authService = authService
+        self.appID = appID
+        self.ssoBroker = ssoBroker
         self.now = now
         if let pendingRecoveryStore {
             self.pendingRecoveryStore = pendingRecoveryStore
@@ -44,6 +57,24 @@ public final class SessionManager: ObservableObject {
             )
         } else {
             self.pendingRecoveryStore = InMemoryPendingRecoveryStore()
+        }
+        if let sessionTimestampStore {
+            self.sessionTimestampStore = sessionTimestampStore
+        } else if let storageKey, !storageKey.isEmpty {
+            self.sessionTimestampStore = UserDefaultsSessionTimestampStore(
+                keyPrefix: "authkit.session_ts.\(storageKey)"
+            )
+        } else {
+            self.sessionTimestampStore = InMemorySessionTimestampStore()
+        }
+        if let pendingSSORequestStore {
+            self.pendingSSORequestStore = pendingSSORequestStore
+        } else if let storageKey, !storageKey.isEmpty {
+            self.pendingSSORequestStore = UserDefaultsPendingSSORequestStore(
+                key: "authkit.pending_sso.\(storageKey)"
+            )
+        } else {
+            self.pendingSSORequestStore = InMemoryPendingSSORequestStore()
         }
         self.pendingPasswordRecovery = self.pendingRecoveryStore.isPending(
             now: now(),
@@ -64,15 +95,7 @@ public final class SessionManager: ObservableObject {
             let stream = await service.events()
             for await event in stream {
                 guard !Task.isCancelled, let self else { break }
-                self.revision += 1
-                self.state = event.user.map(AuthState.authenticated) ?? .unauthenticated
-                if event.isPasswordRecovery {
-                    self.callbackObservedPasswordRecovery = true
-                    self.isPasswordRecovery = true
-                    self.semanticNotice = nil
-                    self.notice = nil
-                }
-                if event.user == nil { self.isPasswordRecovery = false }
+                await self.handleObservedAuthEvent(event)
             }
         }
         observation = task
@@ -84,7 +107,18 @@ public final class SessionManager: ObservableObject {
             let started = revision
             do {
                 let user = try await authService.currentUser()
-                if revision == started { state = user.map(AuthState.authenticated) ?? .unauthenticated }
+                if let user {
+                    if await evictIfWatermarkApplies(for: user.id) {
+                        if revision == started { state = .unauthenticated }
+                        return
+                    }
+                    let established = ensureEstablishedTimestamp(for: user.id)
+                    await publishActiveSSORecord(for: user, establishedAt: established)
+                    if revision == started { state = .authenticated(user) }
+                } else {
+                    if let appID { try? ssoBroker?.removeActiveSession(for: appID) }
+                    if revision == started { state = .unauthenticated }
+                }
             } catch {
                 if revision == started { state = .unauthenticated }
                 throw error
@@ -112,6 +146,7 @@ public final class SessionManager: ObservableObject {
             let started = revision
             do {
                 let user = try await authService.signIn(email: email, password: password)
+                await recordFreshLogin(for: user)
                 if revision == started { state = .authenticated(user) }
             } catch {
                 if revision == started { state = .unauthenticated }
@@ -130,6 +165,7 @@ public final class SessionManager: ObservableObject {
             } else {
                 let started = revision
                 let user = try await authService.currentUser()
+                if let user { await recordFreshLogin(for: user) }
                 if revision == started { state = user.map(AuthState.authenticated) ?? .unauthenticated }
             }
         }
@@ -138,8 +174,15 @@ public final class SessionManager: ObservableObject {
     public func signOut() async {
         await perform {
             clearPendingRecovery()
+            let signingOutUserID = currentAuthenticatedUserID()
             let started = revision
             try await authService.signOut()
+            if let signingOutUserID {
+                sessionTimestampStore.clearEstablishedAt(appID: appID, userID: signingOutUserID)
+            }
+            if let appID {
+                try? ssoBroker?.removeActiveSession(for: appID)
+            }
             if revision == started { state = .unauthenticated }
             isPasswordRecovery = false
             isAccountPresented = false
@@ -149,8 +192,20 @@ public final class SessionManager: ObservableObject {
     public func deleteAccount() async {
         await perform(defaultError: .accountDeletionFailed) {
             clearPendingRecovery()
+            let deletingUserID: UUID?
+            if let currentID = currentAuthenticatedUserID() {
+                deletingUserID = currentID
+            } else {
+                deletingUserID = try? await authService.currentUser()?.id
+            }
             let started = revision
             try await authService.deleteAccount()
+            if let deletingUserID {
+                sessionTimestampStore.clearEstablishedAt(appID: appID, userID: deletingUserID)
+                try? ssoBroker?.recordAccountDeletion(userID: deletingUserID, currentAppID: appID, at: now())
+            } else if let appID {
+                try? ssoBroker?.removeActiveSession(for: appID)
+            }
             if revision == started { state = .unauthenticated }
             isPasswordRecovery = false
             isAccountPresented = false
@@ -164,6 +219,7 @@ public final class SessionManager: ObservableObject {
             clearPendingRecovery()
             let started = revision
             let user = try await authService.signIn(provider: provider, redirectTo: redirectTo)
+            await recordFreshLogin(for: user)
             if revision == started { state = .authenticated(user) }
         }
     }
@@ -206,13 +262,13 @@ public final class SessionManager: ObservableObject {
     }
 
     public func changePassword(currentPassword: String, newPassword: String) async throws {
-        try await performPasswordUpdate {
+        try await performInAppPasswordUpdate {
             try await authService.changePassword(currentPassword: currentPassword, newPassword: newPassword)
         }
     }
 
     public func changePassword(currentPassword: String, newPassword: String, otpCode: String) async throws {
-        try await performPasswordUpdate {
+        try await performInAppPasswordUpdate {
             try await authService.changePassword(
                 currentPassword: currentPassword,
                 newPassword: newPassword,
@@ -222,7 +278,7 @@ public final class SessionManager: ObservableObject {
     }
 
     public func updatePasswordThrowing(_ password: String) async throws {
-        try await performPasswordUpdate {
+        try await performInAppPasswordUpdate {
             try await authService.updatePassword(password)
         }
     }
@@ -249,6 +305,7 @@ public final class SessionManager: ObservableObject {
                 phone: phone
             )
             state = .authenticated(updated)
+            await publishActiveSSORecord(for: updated, establishedAt: nil)
             return updated
         }
     }
@@ -262,6 +319,7 @@ public final class SessionManager: ObservableObject {
                 phone: phone
             )
             state = .authenticated(updated)
+            await publishActiveSSORecord(for: updated, establishedAt: nil)
         }
     }
 
@@ -273,16 +331,18 @@ public final class SessionManager: ObservableObject {
         }
         await waitUntilIdle()
         isLoading = true
-        semanticError = nil
-        errorMessage = nil
-        semanticNotice = nil
-        notice = nil
+        clearFeedback()
         callbackGeneration += 1
         isHandlingCallback = true
         callbackObservedPasswordRecovery = false
         defer {
             isHandlingCallback = false
             finishLoading()
+        }
+
+        if Self.isSSOCallbackURL(url) {
+            await handleSSOCallback(url)
+            return
         }
 
         let params = CallbackURLParser.parseParams(from: url)
@@ -293,6 +353,7 @@ public final class SessionManager: ObservableObject {
 
         do {
             let user = try await authService.handleCallback(url)
+            await recordFreshLogin(for: user)
             state = .authenticated(user)
             let shouldEnterRecovery = !explicitNonRecovery && (
                 explicitRecovery || callbackObservedPasswordRecovery || (hasPendingRecovery && hasAuthMaterial)
@@ -314,16 +375,13 @@ public final class SessionManager: ObservableObject {
     public func clearNotice() { semanticNotice = nil; notice = nil }
     public func clearFeedback() { semanticError = nil; errorMessage = nil; semanticNotice = nil; notice = nil }
 
-    private func perform(
+    func perform(
         defaultError: AuthSessionError = .generic,
         _ operation: () async throws -> Void
     ) async {
         guard !isLoading else { return }
         isLoading = true
-        semanticError = nil
-        errorMessage = nil
-        semanticNotice = nil
-        notice = nil
+        clearFeedback()
         defer { finishLoading() }
         do {
             try await operation()
@@ -340,10 +398,7 @@ public final class SessionManager: ObservableObject {
         _ operation: () async throws -> T
     ) async throws -> T {
         isLoading = true
-        semanticError = nil
-        errorMessage = nil
-        semanticNotice = nil
-        notice = nil
+        clearFeedback()
         defer { finishLoading() }
         do {
             return try await operation()
@@ -357,18 +412,85 @@ public final class SessionManager: ObservableObject {
         }
     }
 
-    private func performPasswordUpdate(_ operation: () async throws -> Void) async throws {
+    private func performInAppPasswordUpdate(_ operation: () async throws -> Void) async throws {
         try await performThrowing(defaultError: .generic) {
-            try await executePasswordUpdateAndGlobalSignOut(operation)
+            try await executeInAppPasswordChange(operation)
         }
     }
 
-    private func executePasswordUpdateAndGlobalSignOut(_ operation: () async throws -> Void) async throws {
+    private func executeInAppPasswordChange(_ operation: () async throws -> Void) async throws {
         try await operation()
+        let actingUser = currentAuthenticatedUser()
+        do {
+            try await authService.signOutOthers()
+        } catch let backendError as AuthBackendError where backendError == .sessionRevoked {
+            try? await authService.signOut()
+            if let userID = actingUser?.id {
+                sessionTimestampStore.clearEstablishedAt(appID: appID, userID: userID)
+            }
+            if let appID {
+                try? ssoBroker?.removeActiveSession(for: appID)
+            }
+            state = .unauthenticated
+            isPasswordRecovery = false
+            isAccountPresented = false
+            throw backendError
+        } catch {
+            // Password update already succeeded; keep current session active on transient transport errors.
+        }
+
+        let resolvedUser = (try? await authService.currentUser()) ?? actingUser
+        if let resolvedUser {
+            state = .authenticated(resolvedUser)
+            let established = ensureEstablishedTimestamp(for: resolvedUser.id)
+            await publishActiveSSORecord(for: resolvedUser, establishedAt: established)
+            if let ssoBroker {
+                try? ssoBroker.removeAllActiveSessions(for: resolvedUser.id, excluding: appID)
+                try? ssoBroker.writeRevocationWatermark(
+                    UserRevocationWatermark(
+                        userID: resolvedUser.id,
+                        reason: .passwordChangedOthers,
+                        sourceAppID: appID,
+                        issuedAt: now()
+                    )
+                )
+            }
+        }
+        isPasswordRecovery = false
+        semanticNotice = .passwordUpdated
+        notice = AuthNotice.passwordUpdated.localizationKey
+    }
+
+    private func executePasswordUpdateAndGlobalSignOut(_ operation: () async throws -> Void) async throws {
+        let actingUserID = currentAuthenticatedUserID()
+        try await operation()
+        let fallbackUserID: UUID?
+        if let actingUserID {
+            fallbackUserID = actingUserID
+        } else {
+            fallbackUserID = try? await authService.currentUser()?.id
+        }
         do {
             try await authService.signOutGlobal()
         } catch {
             try? await authService.signOut()
+        }
+        if let userID = fallbackUserID {
+            sessionTimestampStore.clearEstablishedAt(appID: appID, userID: userID)
+            if let ssoBroker {
+                try? ssoBroker.removeAllActiveSessions(for: userID, excluding: nil)
+                try? ssoBroker.removeSessionLeases(for: userID)
+                try? ssoBroker.writeRevocationWatermark(
+                    UserRevocationWatermark(
+                        userID: userID,
+                        reason: .passwordResetGlobal,
+                        sourceAppID: nil,
+                        issuedAt: now()
+                    )
+                )
+            }
+        } else if let appID {
+            try? ssoBroker?.removeActiveSession(for: appID)
         }
         isPasswordRecovery = false
         isAccountPresented = false
@@ -378,18 +500,70 @@ public final class SessionManager: ObservableObject {
         notice = AuthNotice.passwordUpdated.localizationKey
     }
 
+    private func handleObservedAuthEvent(_ event: AuthSessionEvent) async {
+        revision += 1
+        if let user = event.user {
+            if await evictIfWatermarkApplies(for: user.id) {
+                state = .unauthenticated
+                isPasswordRecovery = false
+                isAccountPresented = false
+                return
+            }
+            let established = ensureEstablishedTimestamp(for: user.id)
+            state = .authenticated(user)
+            if event.isPasswordRecovery {
+                callbackObservedPasswordRecovery = true
+                isPasswordRecovery = true
+                semanticNotice = nil
+                notice = nil
+            }
+            await publishActiveSSORecord(for: user, establishedAt: established)
+        } else {
+            if let appID { try? ssoBroker?.removeActiveSession(for: appID) }
+            state = .unauthenticated
+            isPasswordRecovery = false
+        }
+    }
+
     private func performRefreshAndValidateSession() async {
         guard !isLoading, !isHandlingCallback else { return }
         let startedRevision = revision
         let startedCallbackGen = callbackGeneration
+        let candidateUser: AuthUser?
+        if let current = currentAuthenticatedUser() {
+            candidateUser = current
+        } else {
+            candidateUser = try? await authService.currentUser()
+        }
+        if let candidateUser, await evictIfWatermarkApplies(for: candidateUser.id) {
+            guard revision == startedRevision,
+                  callbackGeneration == startedCallbackGen,
+                  !isHandlingCallback else { return }
+            state = .unauthenticated
+            isPasswordRecovery = false
+            isAccountPresented = false
+            return
+        }
         do {
             let user = try await authService.validateSession()
             guard revision == startedRevision,
                   callbackGeneration == startedCallbackGen,
                   !isHandlingCallback else { return }
             if let user {
+                if await evictIfWatermarkApplies(for: user.id) {
+                    state = .unauthenticated
+                    isPasswordRecovery = false
+                    isAccountPresented = false
+                    return
+                }
+                let established = ensureEstablishedTimestamp(for: user.id)
                 state = .authenticated(user)
+                await publishActiveSSORecord(for: user, establishedAt: established)
             } else {
+                if let candidateUser {
+                    sessionTimestampStore.clearEstablishedAt(appID: appID, userID: candidateUser.id)
+                }
+                if let appID { try? ssoBroker?.removeActiveSession(for: appID) }
                 state = .unauthenticated
                 isPasswordRecovery = false
                 isAccountPresented = false
@@ -399,6 +573,10 @@ public final class SessionManager: ObservableObject {
             guard revision == startedRevision,
                   callbackGeneration == startedCallbackGen,
                   !isHandlingCallback else { return }
+            if let candidateUser {
+                sessionTimestampStore.clearEstablishedAt(appID: appID, userID: candidateUser.id)
+            }
+            if let appID { try? ssoBroker?.removeActiveSession(for: appID) }
             state = .unauthenticated
             isPasswordRecovery = false
             isAccountPresented = false
@@ -449,17 +627,34 @@ public final class SessionManager: ObservableObject {
         }
     }
 
-    private static func classify(_ error: Error, defaultError: AuthSessionError) -> AuthSessionError {
+    func setAuthFeedbackError(_ error: AuthSessionError) {
+        semanticError = error
+        errorMessage = error.localizationKey
+    }
+
+    func setAuthenticatedState(_ user: AuthUser) {
+        state = .authenticated(user)
+    }
+
+    func currentAuthenticatedUser() -> AuthUser? {
+        if case .authenticated(let user) = state { return user }
+        return nil
+    }
+
+    func currentAuthenticatedUserID() -> UUID? {
+        currentAuthenticatedUser()?.id
+    }
+
+    static func classify(_ error: Error, defaultError: AuthSessionError) -> AuthSessionError {
+        if let ssoError = error as? SSOError {
+            return ssoError == .sourceUnavailable ? .ssoUnavailable : .ssoFailed
+        }
         if let backendError = error as? AuthBackendError {
             switch backendError {
-            case .invalidCurrentPassword:
-                return .invalidCurrentPassword
-            case .resetLinkInvalidOrExpired:
-                return .resetLinkExpired
-            case .sessionRevoked:
-                return .sessionExpired
-            case .missingEmail:
-                return defaultError
+            case .invalidCurrentPassword: return .invalidCurrentPassword
+            case .resetLinkInvalidOrExpired: return .resetLinkExpired
+            case .sessionRevoked: return .sessionExpired
+            case .missingEmail: return defaultError
             }
         }
         if isReachabilityURLError(error) {

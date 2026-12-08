@@ -8,6 +8,11 @@ public actor SupabaseAuthBackend: AuthBackend {
     let publishableKey: String?
     let globalOptions: SupabaseClientOptions.GlobalOptions
     let redirectToURL: URL?
+    let storageKey: String?
+    let appID: EcosystemAppID?
+    let ssoBroker: (any CrossAppSSOBroking)?
+    let sessionTimestampStore: (any SessionTimestampStoring)?
+    let localStorage: (any AuthLocalStorage)?
 
     public init(manager: SupabaseManager) {
         self.client = manager.client
@@ -15,6 +20,11 @@ public actor SupabaseAuthBackend: AuthBackend {
         self.publishableKey = manager.publishableKey
         self.globalOptions = manager.globalOptions
         self.redirectToURL = manager.redirectToURL
+        self.storageKey = manager.storageKey
+        self.appID = manager.appID
+        self.ssoBroker = manager.ssoBroker
+        self.sessionTimestampStore = manager.sessionTimestampStore
+        self.localStorage = manager.localStorage
     }
 
     public init(client: SupabaseClient) {
@@ -23,6 +33,11 @@ public actor SupabaseAuthBackend: AuthBackend {
         self.publishableKey = nil
         self.globalOptions = .init()
         self.redirectToURL = nil
+        self.storageKey = nil
+        self.appID = nil
+        self.ssoBroker = nil
+        self.sessionTimestampStore = nil
+        self.localStorage = nil
     }
 
     public func signIn(email: String, password: String) async throws -> AuthUser {
@@ -96,11 +111,110 @@ public actor SupabaseAuthBackend: AuthBackend {
     }
 
     public func signOut() async throws {
+        if let ssoBroker,
+           let session = client.auth.currentSession {
+            let sessionID = AuthSessionSnapshot.extractSessionID(fromAccessToken: session.accessToken)
+            let established = sessionTimestampStore?.establishedAt(appID: appID, userID: session.user.id)
+            let activeWatermark = try? ssoBroker.activeRevocationWatermark(
+                for: session.user.id,
+                appID: appID,
+                sessionEstablishedAt: established
+            )
+            let hasSibling = sessionID.flatMap { id in
+                appID.flatMap { currentApp in
+                    try? ssoBroker.hasSiblingSession(sharingSessionID: id, excluding: currentApp)
+                }
+            } ?? false
+            if activeWatermark != nil || hasSibling {
+                let key = storageKey ?? "supabase.auth.token"
+                try? localStorage?.remove(key: key)
+                if let appID {
+                    try? ssoBroker.removeActiveSession(for: appID)
+                }
+                return
+            }
+        }
         try await client.auth.signOut(scope: .local)
     }
 
     public func signOutGlobal() async throws {
         try await client.auth.signOut(scope: .global)
+    }
+
+    public func signOutOthers() async throws {
+        do {
+            try await client.auth.signOut(scope: .others)
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            throw AuthBackendError.sessionRevoked
+        }
+        _ = try? await client.auth.refreshSession()
+        if let session = client.auth.currentSession,
+           let ssoBroker,
+           let sessionID = AuthSessionSnapshot.extractSessionID(fromAccessToken: session.accessToken) {
+            let updatedAt = Date()
+            try? ssoBroker.writeSessionLease(
+                SharedSessionLease(
+                    sessionID: sessionID,
+                    userID: session.user.id,
+                    accessToken: session.accessToken,
+                    refreshToken: session.refreshToken,
+                    expiresAt: session.expiresAt,
+                    updatedAt: updatedAt
+                )
+            )
+            sessionTimestampStore?.setLeaseUpdatedAt(updatedAt, sessionID: sessionID)
+        }
+    }
+
+    public func signInWithSSOTicket(_ ticket: SSOHandoffTicket) async throws -> AuthUser {
+        do {
+            if let tokenHash = ticket.magicLinkTokenHash, !tokenHash.isEmpty {
+                let response = try await client.auth.verifyOTP(tokenHash: tokenHash, type: .magiclink)
+                return Self.makeAuthUser(from: response.user)
+            }
+            let session = try await client.auth.setSession(
+                accessToken: ticket.accessToken,
+                refreshToken: ticket.refreshToken
+            )
+            if let ssoBroker,
+               let sessionID = AuthSessionSnapshot.extractSessionID(fromAccessToken: session.accessToken)
+                ?? ticket.sessionID {
+                let updatedAt = Date()
+                try? ssoBroker.writeSessionLease(
+                    SharedSessionLease(
+                        sessionID: sessionID,
+                        userID: session.user.id,
+                        accessToken: session.accessToken,
+                        refreshToken: session.refreshToken,
+                        expiresAt: session.expiresAt,
+                        updatedAt: updatedAt
+                    )
+                )
+                sessionTimestampStore?.setLeaseUpdatedAt(updatedAt, sessionID: sessionID)
+            }
+            return Self.makeAuthUser(from: session.user)
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            throw AuthBackendError.sessionRevoked
+        }
+    }
+
+    public func currentSessionSnapshot() async throws -> AuthSessionSnapshot? {
+        let session: Session
+        do {
+            session = try await client.auth.session
+        } catch AuthError.sessionMissing {
+            return nil
+        } catch let error as AuthError where Self.isSessionRevokedError(error) {
+            throw AuthBackendError.sessionRevoked
+        }
+        return AuthSessionSnapshot(
+            userID: session.user.id,
+            email: session.user.email,
+            accessToken: session.accessToken,
+            refreshToken: session.refreshToken,
+            sessionID: AuthSessionSnapshot.extractSessionID(fromAccessToken: session.accessToken),
+            expiresAt: session.expiresAt
+        )
     }
 
     public func deleteAccount() async throws {
@@ -290,7 +404,7 @@ public actor SupabaseAuthBackend: AuthBackend {
         case .sessionMissing, .jwtVerificationFailed:
             return true
         case .api(_, let errorCode, _, let response):
-            if response.statusCode == 401 || response.statusCode == 403 {
+            if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 404 {
                 return true
             }
             let revokedCodes: Set<ErrorCode> = [
