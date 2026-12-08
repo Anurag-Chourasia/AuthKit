@@ -121,3 +121,67 @@ enum CallbackURLParser {
         return plusDecoded.removingPercentEncoding ?? plusDecoded
     }
 }
+
+/// Persists outgoing Cross-App SSO state/nonce across app switches.
+public protocol PendingSSORequestStoring: Sendable {
+    func save(_ request: PendingSSORequest)
+    func load() -> PendingSSORequest?
+    func clear()
+}
+
+public final class InMemoryPendingSSORequestStore: PendingSSORequestStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: PendingSSORequest?
+
+    public init() {}
+
+    public func save(_ request: PendingSSORequest) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.request = request
+    }
+
+    public func load() -> PendingSSORequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return request
+    }
+
+    public func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        request = nil
+    }
+}
+
+public final class UserDefaultsPendingSSORequestStore: PendingSSORequestStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(key: String, defaults: UserDefaults = .standard) {
+        self.key = key
+        self.defaults = defaults
+    }
+
+    public func save(_ request: PendingSSORequest) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let data = try? JSONEncoder().encode(request) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    public func load() -> PendingSSORequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(PendingSSORequest.self, from: data)
+    }
+
+    public func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        defaults.removeObject(forKey: key)
+    }
+}

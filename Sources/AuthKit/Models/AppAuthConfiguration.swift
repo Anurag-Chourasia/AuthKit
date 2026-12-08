@@ -8,6 +8,8 @@ public struct AppAuthConfiguration: Sendable {
     public let storageKey: String
     public let providers: [AuthProvider]
     public let environment: AuthEnvironment
+    public let appID: EcosystemAppID?
+    public let ssoAccessGroup: String?
 
     public init(
         projectURL: URL,
@@ -15,7 +17,9 @@ public struct AppAuthConfiguration: Sendable {
         callbackURL: URL,
         storageKey: String,
         providers: [AuthProvider] = [],
-        environment: AuthEnvironment = .production
+        environment: AuthEnvironment = .production,
+        appID: EcosystemAppID? = nil,
+        ssoAccessGroup: String? = nil
     ) {
         self.projectURL = projectURL
         self.publishableKey = publishableKey
@@ -23,6 +27,8 @@ public struct AppAuthConfiguration: Sendable {
         self.storageKey = storageKey
         self.providers = providers
         self.environment = environment
+        self.appID = appID ?? EcosystemAppID.infer(fromCallbackURL: callbackURL)
+        self.ssoAccessGroup = ssoAccessGroup
     }
 
     public static func fromBundle(
@@ -44,13 +50,21 @@ public struct AppAuthConfiguration: Sendable {
         let names = (bundle.object(forInfoDictionaryKey: "AUTH_PROVIDERS") as? String ?? "")
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         let storageSuffix = environment == .staging ? ".supabase.staging.session" : ".supabase.session"
+        let resolvedAppID = EcosystemAppID.infer(fromCallbackURL: callback)
+            ?? EcosystemAppID.infer(fromBundleIdentifier: bundleID)
+        let hasSSOInfoKey = bundle.object(forInfoDictionaryKey: "AUTH_SSO_ACCESS_GROUP") != nil
+        let ssoGroup = (resolvedAppID != nil || hasSSOInfoKey)
+            ? KeychainAccessGroupResolver.resolveAccessGroup(bundle: bundle)
+            : nil
         return .init(
             projectURL: url,
             publishableKey: key,
             callbackURL: callback,
             storageKey: bundleID + storageSuffix,
             providers: names.compactMap(AuthProvider.init(rawValue:)),
-            environment: environment
+            environment: environment,
+            appID: resolvedAppID,
+            ssoAccessGroup: ssoGroup
         )
     }
 

@@ -202,6 +202,20 @@ final class AuthBackendDefaultsAndServiceTests: XCTestCase {
         let afterGlobalSignOut = try await activeBackend.currentUser()
         XCTAssertNil(afterGlobalSignOut)
 
+        try await activeBackend.signOutOthers()
+        let snap = try await activeBackend.currentSessionSnapshot()
+        XCTAssertNil(snap)
+        do {
+            _ = try await activeBackend.signInWithSSOTicket(
+                SSOHandoffTicket(
+                    nonce: "n", state: "s", sourceAppID: .myTV, targetAppID: .showBook,
+                    userID: UUID(), accessToken: "a", refreshToken: "r",
+                    expiresAt: Date().addingTimeInterval(60)
+                )
+            )
+            XCTFail("Expected default signInWithSSOTicket to throw")
+        } catch SSOError.sourceUnavailable {}
+
         XCTAssertEqual(AuthBackendError.invalidCurrentPassword.localizedDescription, "errors.invalid_current_password")
         XCTAssertEqual(
             AuthBackendError.resetLinkInvalidOrExpired(message: "expired").localizedDescription,
@@ -243,6 +257,15 @@ final class AuthBackendDefaultsAndServiceTests: XCTestCase {
         try await service.verifyCurrentPassword("pwd")
         let validated = try await service.validateSession()
         try await service.signOutGlobal()
+        try await service.signOutOthers()
+        _ = try await service.currentSessionSnapshot()
+        _ = try? await service.signInWithSSOTicket(
+            SSOHandoffTicket(
+                nonce: "n", state: "s", sourceAppID: .myTV, targetAppID: .showBook,
+                userID: UUID(), accessToken: "a", refreshToken: "r",
+                expiresAt: Date().addingTimeInterval(60)
+            )
+        )
 
         XCTAssertEqual(p1.email, "u@example.com")
         XCTAssertEqual(p2.firstName, "Only")

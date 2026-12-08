@@ -13,7 +13,9 @@ private actor FlowSpyBackend: AuthBackend {
     var saveProfileError: (any Error)?
     var callbackError: (any Error)?
     var signOutGlobalError: (any Error)?
+    var signOutOthersError: (any Error)?
     var signOutGlobalCalls = 0
+    var signOutOthersCalls = 0
     var signOutLocalCalls = 0
     var verifyCalls = 0
     var resetWithRedirectCalls: [(String, URL)] = []
@@ -37,6 +39,7 @@ private actor FlowSpyBackend: AuthBackend {
     func setSaveProfileError(_ e: (any Error)?) { saveProfileError = e }
     func setCallbackError(_ e: (any Error)?) { callbackError = e }
     func setSignOutGlobalError(_ e: (any Error)?) { signOutGlobalError = e }
+    func setSignOutOthersError(_ e: (any Error)?) { signOutOthersError = e }
     func setActiveSignInDelay(_ value: Bool) { activeSignInDelay = value }
     func emit(_ event: AuthSessionEvent) { eventContinuation.yield(event) }
 
@@ -112,6 +115,10 @@ private actor FlowSpyBackend: AuthBackend {
         signOutGlobalCalls += 1
         if let signOutGlobalError { throw signOutGlobalError }
         user = nil
+    }
+    func signOutOthers() async throws {
+        signOutOthersCalls += 1
+        if let signOutOthersError { throw signOutOthersError }
     }
     func deleteAccount() async throws { user = nil }
 }
@@ -245,27 +252,50 @@ final class AuthKitLifecycleFlowTests: XCTestCase {
         XCTAssertEqual(sut.errorMessage, AuthSessionError.resetLinkExpired.localizationKey)
     }
 
-    func testPasswordUpdatesTriggerGlobalSignOutAndFallbackLocalSignOut() async throws {
-        let backend = FlowSpyBackend(user: AuthUser(id: UUID(), email: "a@example.com"))
+    func testPasswordUpdatesTriggerScopedOthersAndGlobalSignOut() async throws {
+        let initial = AuthUser(id: UUID(), email: "a@example.com")
+        let backend = FlowSpyBackend(user: initial)
         let sut = SessionManager(authService: AuthService(backend: backend))
         await sut.restoreSession()
         sut.showAccount()
 
+        // In-app password change invokes signOutOthers and keeps current app authenticated
         try await sut.updatePasswordThrowing("NewStrongPass123!")
+        var othersCalls = await backend.signOutOthersCalls
         var globalCalls = await backend.signOutGlobalCalls
-        XCTAssertEqual(globalCalls, 1)
-        XCTAssertEqual(sut.state, .unauthenticated)
-        XCTAssertFalse(sut.isAccountPresented)
+        XCTAssertEqual(othersCalls, 1)
+        XCTAssertEqual(globalCalls, 0)
+        XCTAssertEqual(sut.state, .authenticated(initial))
+        XCTAssertTrue(sut.isAccountPresented)
         XCTAssertFalse(sut.isPasswordRecovery)
         XCTAssertEqual(sut.semanticNotice, .passwordUpdated)
 
-        await sut.signIn(email: "a@example.com", password: "NewStrongPass123!")
-        await backend.setSignOutGlobalError(URLError(.timedOut))
+        // Transient signOutOthers error still preserves active session
+        await backend.setSignOutOthersError(URLError(.timedOut))
         try await sut.changePassword(currentPassword: "NewStrongPass123!", newPassword: "AnotherPass456!")
+        othersCalls = await backend.signOutOthersCalls
+        XCTAssertEqual(othersCalls, 2)
+        XCTAssertEqual(sut.state, .authenticated(initial))
+        XCTAssertEqual(sut.semanticNotice, .passwordUpdated)
+
+        // Session revoked during signOutOthers signs out locally and rethrows
+        await backend.setSignOutOthersError(AuthBackendError.sessionRevoked)
+        do {
+            try await sut.updatePasswordThrowing("RevokedPass789!")
+            XCTFail("Expected sessionRevoked to rethrow")
+        } catch AuthBackendError.sessionRevoked {
+            XCTAssertEqual(sut.state, .unauthenticated)
+        }
+        await backend.setSignOutOthersError(nil)
+
+        // Recovery password update invokes signOutGlobal (with local signOut fallback)
+        await sut.signIn(email: "a@example.com", password: "AnotherPass456!")
+        await backend.setSignOutGlobalError(URLError(.timedOut))
+        await sut.updatePassword("GlobalPass123!")
         globalCalls = await backend.signOutGlobalCalls
         let localCalls = await backend.signOutLocalCalls
-        XCTAssertEqual(globalCalls, 2)
-        XCTAssertEqual(localCalls, 1)
+        XCTAssertEqual(globalCalls, 1)
+        XCTAssertEqual(localCalls, 2)
         XCTAssertEqual(sut.state, .unauthenticated)
         XCTAssertEqual(sut.semanticNotice, .passwordUpdated)
 

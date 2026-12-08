@@ -1,6 +1,7 @@
 import SwiftUI
 import AuthKit
 import DesignTokensKit
+import LocalizationKit
 import UIComponentsKit
 
 public typealias AuthBackendFactory = @Sendable (AppAuthConfiguration) -> any AuthBackend
@@ -11,26 +12,32 @@ public struct AppAuthGate<Content: View>: View {
     private let configuration: AppAuthConfiguration?
     private var configurationProvider: (any AuthConfigurationProviding)?
     private let backendFactory: AuthBackendFactory?
+    private let ssoBroker: (any CrossAppSSOBroking)?
     @State private var dynamicConfiguration: AppAuthConfiguration?
     @State private var checkedReadiness = false
     private let brand: AuthBrand
     private let localizer: any AuthLocalizing
     private let onSignedOut: () -> Void
     private let pendingCallbackURL: Binding<URL?>
+    private let pendingSSORequestURL: Binding<URL?>
     private let content: (AuthUser, SessionManager) -> Content
 
     public init(brand: AuthBrand,
                 configuration: AppAuthConfiguration? = .fromBundle(),
                 backendFactory: AuthBackendFactory? = nil,
                 localizer: (any AuthLocalizing)? = nil,
+                ssoBroker: (any CrossAppSSOBroking)? = nil,
                 pendingCallbackURL: Binding<URL?> = .constant(nil),
+                pendingSSORequestURL: Binding<URL?> = .constant(nil),
                 onSignedOut: @escaping () -> Void = {},
                 @ViewBuilder content: @escaping (AuthUser, SessionManager) -> Content) {
         self.configuration = configuration
         self.backendFactory = backendFactory
         self.brand = brand
         self.localizer = localizer ?? DefaultAuthLocalizer()
+        self.ssoBroker = ssoBroker
         self.pendingCallbackURL = pendingCallbackURL
+        self.pendingSSORequestURL = pendingSSORequestURL
         self.onSignedOut = onSignedOut
         self.content = content
     }
@@ -39,11 +46,14 @@ public struct AppAuthGate<Content: View>: View {
                 configurationProvider: any AuthConfigurationProviding,
                 backendFactory: AuthBackendFactory? = nil,
                 localizer: (any AuthLocalizing)? = nil,
+                ssoBroker: (any CrossAppSSOBroking)? = nil,
                 pendingCallbackURL: Binding<URL?> = .constant(nil),
+                pendingSSORequestURL: Binding<URL?> = .constant(nil),
                 onSignedOut: @escaping () -> Void = {},
                 @ViewBuilder content: @escaping (AuthUser, SessionManager) -> Content) {
         self.init(brand: brand, configuration: nil, backendFactory: backendFactory, localizer: localizer,
-                  pendingCallbackURL: pendingCallbackURL, onSignedOut: onSignedOut, content: content)
+                  ssoBroker: ssoBroker, pendingCallbackURL: pendingCallbackURL,
+                  pendingSSORequestURL: pendingSSORequestURL, onSignedOut: onSignedOut, content: content)
         self.configurationProvider = configurationProvider
     }
 
@@ -68,7 +78,9 @@ public struct AppAuthGate<Content: View>: View {
             ConfiguredAuthGate(brand: brand, configuration: configuration,
                                backendFactory: backendFactory,
                                localizer: localizer,
+                               ssoBroker: ssoBroker,
                                pendingCallbackURL: pendingCallbackURL,
+                               pendingSSORequestURL: pendingSSORequestURL,
                                onSignedOut: onSignedOut, content: content)
         } else {
             VStack(spacing: \.sixteen) {
@@ -93,22 +105,40 @@ private struct ConfiguredAuthGate<Content: View>: View {
     let onSignedOut: () -> Void
     let content: (AuthUser, SessionManager) -> Content
     @Binding var pendingCallbackURL: URL?
+    @Binding var pendingSSORequestURL: URL?
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @StateObject private var session: SessionManager
+    @State private var activeSSORequest: SSOAuthorizationRequest?
+    @State private var isAuthorizingSSO = false
 
     init(brand: AuthBrand, configuration: AppAuthConfiguration,
          backendFactory: AuthBackendFactory,
          localizer: any AuthLocalizing,
+         ssoBroker: (any CrossAppSSOBroking)?,
          pendingCallbackURL: Binding<URL?>,
+         pendingSSORequestURL: Binding<URL?>,
          onSignedOut: @escaping () -> Void, content: @escaping (AuthUser, SessionManager) -> Content) {
         self.brand = brand; self.configuration = configuration
         self.localizer = localizer
         self._pendingCallbackURL = pendingCallbackURL
+        self._pendingSSORequestURL = pendingSSORequestURL
         self.onSignedOut = onSignedOut; self.content = content
+        let resolvedBroker: (any CrossAppSSOBroking)?
+        if let ssoBroker {
+            resolvedBroker = ssoBroker
+        } else if let accessGroup = configuration.ssoAccessGroup, !accessGroup.isEmpty {
+            let store = KeychainCrossAppSSOStore(accessGroup: accessGroup)
+            resolvedBroker = store.isAvailable ? store : nil
+        } else {
+            resolvedBroker = nil
+        }
         let backend = backendFactory(configuration)
         let manager = SessionManager(
             authService: AuthService(backend: backend),
-            storageKey: configuration.storageKey
+            storageKey: configuration.storageKey,
+            appID: configuration.appID,
+            ssoBroker: resolvedBroker
         )
         _session = StateObject(wrappedValue: manager)
     }
@@ -152,8 +182,12 @@ private struct ConfiguredAuthGate<Content: View>: View {
         .task(id: pendingCallbackURL) {
             guard let url = pendingCallbackURL else { return }
             pendingCallbackURL = nil
-            guard configuration.accepts(url) else { return }
-            await session.handleCallback(url)
+            await routeCallbackURL(url)
+        }
+        .task(id: pendingSSORequestURL) {
+            guard let url = pendingSSORequestURL else { return }
+            pendingSSORequestURL = nil
+            await handleIncomingSSORequest(url)
         }
         .onAuthValueChange(of: scenePhase) { newPhase in
             if newPhase == .active {
@@ -167,8 +201,36 @@ private struct ConfiguredAuthGate<Content: View>: View {
             if recovering { session.isAccountPresented = false }
         }
         .onOpenURL { url in
-            guard configuration.accepts(url) else { return }
-            Task { await session.handleCallback(url) }
+            if session.parseIncomingSSORequest(url) != nil {
+                Task { await handleIncomingSSORequest(url) }
+            } else {
+                Task { await routeCallbackURL(url) }
+            }
+        }
+        .sheet(item: $activeSSORequest) { request in
+            SSOAuthorizeSheet(
+                request: request,
+                sourceAppName: brand.title,
+                userEmail: currentEmail ?? localizer.string(\CommonStrings.accountSignedIn),
+                localizer: localizer,
+                palette: brand.palette,
+                isSubmitting: isAuthorizingSSO,
+                onContinue: {
+                    guard !isAuthorizingSSO else { return }
+                    isAuthorizingSSO = true
+                    Task {
+                        let callback = await session.approveIncomingSSORequest(request)
+                        isAuthorizingSSO = false
+                        activeSSORequest = nil
+                        if let callback { openURL(callback) }
+                    }
+                },
+                onCancel: {
+                    let callback = session.declineIncomingSSORequest(request)
+                    activeSSORequest = nil
+                    if let callback { openURL(callback) }
+                }
+            )
         }
         .overlay(alignment: .top) {
             if case .authenticated = session.state, let notice = session.semanticNotice {
@@ -182,9 +244,33 @@ private struct ConfiguredAuthGate<Content: View>: View {
         }
         .animation(.easeInOut, value: session.semanticNotice)
     }
+    private var currentEmail: String? {
+        if case .authenticated(let user) = session.state { return user.email }
+        return nil
+    }
     private var authView: some View {
         AuthView(session: session, brand: brand, redirectTo: configuration.callbackURL,
                  providers: configuration.providers, localizer: localizer)
+    }
+    private func routeCallbackURL(_ url: URL) async {
+        let isSSOCallback = url.scheme?.lowercased() == configuration.callbackURL.scheme?.lowercased()
+            && url.host?.lowercased() == "sso"
+            && url.path == "/callback"
+        guard configuration.accepts(url) || isSSOCallback else { return }
+        await session.handleCallback(url)
+    }
+    private func handleIncomingSSORequest(_ url: URL) async {
+        guard let request = session.parseIncomingSSORequest(url) else { return }
+        if session.state == .loading {
+            await session.ensureValidatedForSSO()
+        } else {
+            await session.refreshAndValidateSession()
+        }
+        if case .authenticated = session.state {
+            activeSSORequest = request
+        } else if let unavailableURL = session.unavailableSSOCallbackURL(for: request) {
+            openURL(unavailableURL)
+        }
     }
 }
 

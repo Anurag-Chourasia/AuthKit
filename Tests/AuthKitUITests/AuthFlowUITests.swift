@@ -31,6 +31,18 @@ private actor UIFlowBackend: AuthBackend {
     func updatePassword(_ password: String) async throws {
         if updateShouldFail { throw URLError(.notConnectedToInternet) }
     }
+    func updateProfile(email: String?, firstName: String?, lastName: String?, phone: String?) async throws -> AuthUser {
+        let updated = AuthUser(
+            id: user?.id ?? UUID(),
+            email: email ?? user?.email,
+            firstName: firstName ?? user?.firstName,
+            lastName: lastName ?? user?.lastName,
+            phone: phone ?? user?.phone,
+            provider: user?.provider
+        )
+        user = updated
+        return updated
+    }
     func signIn(provider: AuthProvider, redirectTo: URL) async throws -> AuthUser {
         AuthUser(id: UUID(), email: nil)
     }
@@ -132,7 +144,12 @@ final class AuthFlowUITests: XCTestCase {
 
         await backend.setUpdateShouldFail(false)
         try await sheet.onUpdatePassword?("NewPassword123!")
-        XCTAssertEqual(session.state, .unauthenticated)
+        if case .authenticated(let stillAuthed) = session.state {
+            XCTAssertEqual(stillAuthed.firstName, "Updated")
+        } else {
+            XCTFail("Expected in-app password change to keep user authenticated")
+        }
+        XCTAssertEqual(session.semanticNotice, .passwordUpdated)
         sheet.onDismiss()
         XCTAssertTrue(dismissed)
     }

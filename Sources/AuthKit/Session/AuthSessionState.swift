@@ -24,6 +24,8 @@ public enum AuthSessionError: String, CaseIterable, Equatable, Sendable {
     case invalidCurrentPassword = "errors.invalid_current_password"
     case resetLinkExpired = "errors.reset_link_expired"
     case accountDeletionFailed = "errors.account_deletion_failed"
+    case ssoUnavailable = "auth.sso.unavailable"
+    case ssoFailed = "auth.sso.failed"
     case generic = "errors.generic"
 
     public var localizationKey: String { rawValue }

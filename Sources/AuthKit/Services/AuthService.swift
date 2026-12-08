@@ -38,6 +38,15 @@ public final class AuthService: Sendable {
     public func signOutGlobal() async throws {
         try await backend.signOutGlobal()
     }
+    public func signOutOthers() async throws {
+        try await backend.signOutOthers()
+    }
+    public func signInWithSSOTicket(_ ticket: SSOHandoffTicket) async throws -> AuthUser {
+        try await backend.signInWithSSOTicket(ticket)
+    }
+    public func currentSessionSnapshot() async throws -> AuthSessionSnapshot? {
+        try await backend.currentSessionSnapshot()
+    }
     public func validateSession() async throws -> AuthUser? {
         try await backend.validateSession()
     }
