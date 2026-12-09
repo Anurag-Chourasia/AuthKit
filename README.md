@@ -7,7 +7,7 @@ A modular, secure authentication and session management architecture built with 
 ![Toolchain](https://img.shields.io/badge/Xcode-27.1-purple)
 ![CI](https://img.shields.io/badge/CI-Passing-brightgreen)
 ![SwiftLint](https://img.shields.io/badge/SwiftLint-0.65.1%20Strict-green)
-![Version](https://img.shields.io/badge/Release-v0.8.0-blueviolet)
+![Version](https://img.shields.io/badge/Release-v0.29.1-blueviolet)
 ![License](https://img.shields.io/badge/License-MIT-lightgrey)
 
 ---
@@ -44,11 +44,12 @@ flowchart TD
     AuthView --> Localisation["LocalisationKit"]
 ```
 
-### Supported Flows:
-1. **Email & Password**: Registration, login, password reset requests, and callback handling.
-2. **Federated OAuth**: Google, GitHub, and Apple via Supabase PKCE browser authorization.
-3. **Session Lifecycle**: Background token refresh, app relaunch restoration, and local session termination.
-4. **Account Management**: Profile viewing, password reset trigger, account sign-out, and account deletion confirmation with explicit accessibility identifiers.
+### Supported Flows (`v0.29.1`):
+1. **Email & Password + Cross-App Profile Sync**: Registration, login, and single-roundtrip `user_metadata` profile updates (`first_name`, `last_name`, `phone`) synchronized across all 3 apps via `refreshAndValidateSession()` on launch, foreground, and settings presentation.
+2. **Federated OAuth & Recovery Links**: Google, GitHub, and Apple via PKCE browser OAuth, plus token-hash, PKCE, and implicit password-recovery callback handling (`SessionRecoverySupport`) with serialized callback queuing.
+3. **Staged Change Password (`ChangePasswordSheet`)**: Verifies the current password first via an ephemeral `SupabaseClient` (preventing active-session revocation on wrong attempts), hides the old-password step on success, and reveals a **Send Reset Link** fallback after 3 failed attempts.
+4. **Scoped Logout & Multi-Account Deletion Isolation**: In-app password change revokes other sessions (`signOut(scope: .others)`) while keeping the current app active; forgot-password reset links revoke all sessions (`signOut(scope: .global)`). Account deletion logs out all apps using that same `user.id` while leaving different accounts unaffected.
+5. **Cross-App SSO (`CrossAppSSOBroking`)**: Hybrid Shared Keychain Access Group + App-Switch URL Scheme handoff (`mytv`, `showbook`, `motivationdaily`) with revocation watermark checks (`SessionTimestampStoring`).
 
 ---
 
@@ -56,10 +57,10 @@ flowchart TD
 
 | Direction | Package / Project | Responsibility |
 |---|---|---|
-| **Upstream Dependencies** | **DesignTokensKit** (`v1.22.3`) | Brand palettes (`BrandPalette.showBook`, `myTV`, `motivationDaily`) and button geometry. |
-| | **UIComponentsKit** (`v1.9.0`) | Reusable surfaces, text fields, banners, and buttons. |
-| | **LocalisationKit** (`v0.8.1`) | Localized authentication labels, prompts, and error messages. |
-| | **FoundationKit** (`v0.2.0`) | Structured logging abstractions. |
+| **Upstream Dependencies** | **DesignTokensKit** (`v1.27.0`) | Brand palettes (`BrandPalette.showBook`, `myTV`, `motivationDaily`) and button geometry. |
+| | **UIComponentsKit** (`v1.13.0`) | Reusable surfaces, text fields, banners, and buttons. |
+| | **LocalisationKit** (`v0.13.0`) | Localized authentication notices, password-change prompts, and SSO/error alerts. |
+| | **FoundationKit** (`v0.3.0`) | Structured logging abstractions. |
 | **Downstream Consumers** | **ShowBook** | Secures book bookmark ownership, user preferences, and export features. |
 | | **myTV** | Secures channel favorites across devices and user preferences. |
 | | **Motivation Daily** | Secures favorite quotes, custom wallpaper collections, and share studio credits. |
